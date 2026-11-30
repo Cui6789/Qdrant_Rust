@@ -22,6 +22,7 @@ use crate::embedding::EmbeddingProvider;
 use crate::error::{KbError, Result};
 use crate::ingest::upload::{UploadInput, UploadParser};
 use crate::models::{CollectionInfo, EmbeddingInfo, HealthStatus, IngestResult};
+use crate::namespace::{display_name, validate_storage_name, CollectionScope};
 use crate::rerank::RerankProvider;
 use crate::store::QdrantStore;
 
@@ -101,7 +102,7 @@ impl KnowledgeBaseService {
 
     /// Reports Qdrant connectivity and the active embedding configuration.
     pub async fn health(&self) -> HealthStatus {
-        let (status, qdrant) = match self.store.list_collections().await {
+        let (status, qdrant) = match self.store.list_collection_names().await {
             Ok(_) => ("ok", "ok"),
             Err(_) => ("degraded", "unavailable"),
         };
@@ -121,13 +122,22 @@ impl KnowledgeBaseService {
         self.store.list_collections().await
     }
 
+    /// Lists metadata for collections in an authorized scope.
+    pub async fn list_scoped_collections(
+        &self,
+        scope: &CollectionScope,
+    ) -> Result<Vec<CollectionInfo>> {
+        self.store.list_scoped_collections(scope).await
+    }
+
     /// Verifies that this runtime's embeddings fit the target collection.
     async fn check_collection_dimension(&self, name: &str) -> Result<()> {
         let collection = self.store.collection_info(name).await?;
         let dimension = self.embedder.dimension() as u64;
         if collection.vector_size != dimension {
             return Err(KbError::DimensionMismatch(format!(
-                "collection {name} uses {} dimensions, but the active embedding produces {dimension}; create a new collection and re-ingest the documents",
+                "collection {} uses {} dimensions, but the active embedding produces {dimension}; create a new collection and re-ingest the documents",
+                display_name(name),
                 collection.vector_size
             )));
         }
@@ -136,9 +146,9 @@ impl KnowledgeBaseService {
 
     /// Creates a collection sized for the active embedding provider.
     pub async fn create_collection(&self, name: &str) -> Result<CollectionInfo> {
-        validate_collection_name(name)?;
+        validate_storage_name(name)?;
         if self.store.collection_exists(name).await? {
-            return Err(KbError::CollectionExists(name.to_string()));
+            return Err(KbError::CollectionExists(display_name(name).to_string()));
         }
         let dimension = self.embedder.dimension() as u64;
         self.store.create_collection(name, dimension).await?;
@@ -152,7 +162,7 @@ impl KnowledgeBaseService {
     /// Deletes an existing collection.
     pub async fn delete_collection(&self, name: &str) -> Result<()> {
         if !self.store.collection_exists(name).await? {
-            return Err(KbError::CollectionNotFound(name.to_string()));
+            return Err(KbError::CollectionNotFound(display_name(name).to_string()));
         }
         self.store.delete_collection(name).await
     }

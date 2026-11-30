@@ -2,6 +2,9 @@
   "use strict";
 
   const API_ROOT = "/admin/api";
+  const AUTH_ROOT = "/auth";
+  const SESSION_STORAGE_KEY = "kb.session";
+  const MIN_PASSWORD_CHARS = 12;
   const DOCUMENT_PAGE_SIZE = 25;
   const CHUNK_PAGE_SIZE = 25;
   const SETTINGS_SECTIONS = {
@@ -95,7 +98,8 @@
   };
 
   const state = {
-    accessKey: null,
+    sessionToken: null,
+    principal: null,
     settings: null,
     collections: [],
     selectedCollection: null,
@@ -116,6 +120,18 @@
     settingsBusy: false,
     settingsTab: "embedding",
     settingsProbeAbort: null,
+    adminPanel: "collections",
+    users: [],
+    departments: [],
+    usersLoaded: false,
+    departmentsLoaded: false,
+    usersRequestToken: 0,
+    departmentsRequestToken: 0,
+    accountEditing: null,
+    accountBusy: false,
+    departmentBusy: false,
+    authenticating: false,
+    loggingOut: false,
   };
 
   class ApiError extends Error {
@@ -125,6 +141,84 @@
       this.status = status;
       this.sessionExpired = Boolean(options.sessionExpired);
     }
+  }
+
+  function readStoredSessionToken() {
+    try {
+      const token = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
+      return typeof token === "string" && token ? token : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function persistSessionToken(token) {
+    try {
+      window.sessionStorage.setItem(SESSION_STORAGE_KEY, token);
+    } catch {
+      // A blocked storage area must not prevent an otherwise valid sign-in.
+    }
+  }
+
+  function removeStoredSessionToken() {
+    try {
+      window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    } catch {
+      // Nothing local can be cleared when storage is unavailable.
+    }
+  }
+
+  function normalizeDepartment(department) {
+    if (!department || typeof department !== "object") {
+      return null;
+    }
+    const slug = typeof department.slug === "string" ? department.slug.trim() : "";
+    const name = typeof department.name === "string" ? department.name.trim() : "";
+    if (!slug || !name) {
+      return null;
+    }
+    return {
+      id: department.id ?? slug,
+      slug,
+      name,
+    };
+  }
+
+  function normalizePrincipal(principal) {
+    if (!principal || typeof principal !== "object") {
+      return null;
+    }
+    const username = typeof principal.username === "string" ? principal.username.trim() : "";
+    if (!username || principal.id === null || principal.id === undefined) {
+      return null;
+    }
+    const departments = [];
+    const seen = new Set();
+    if (Array.isArray(principal.departments)) {
+      for (const rawDepartment of principal.departments) {
+        const department = normalizeDepartment(rawDepartment);
+        if (department && !seen.has(department.slug)) {
+          seen.add(department.slug);
+          departments.push(department);
+        }
+      }
+    }
+    return {
+      id: principal.id,
+      username,
+      role: principal.role === "admin" ? "admin" : "user",
+      active: principal.active !== false,
+      departments,
+    };
+  }
+
+  function isAdminPrincipal(principal) {
+    return principal?.role === "admin" && principal.active !== false;
+  }
+
+  function samePrincipalId(left, right) {
+    return left !== null && left !== undefined && right !== null && right !== undefined &&
+      String(left) === String(right);
   }
 
   const elements = {
@@ -138,7 +232,8 @@
     openSettingsButton: byId("openSettingsButton"),
     logoutButton: byId("logoutButton"),
     signInForm: byId("signInForm"),
-    accessKeyInput: byId("accessKeyInput"),
+    usernameInput: byId("usernameInput"),
+    passwordInput: byId("passwordInput"),
     signInSubmit: byId("signInSubmit"),
     signInError: byId("signInError"),
     collectionsCount: byId("collectionsCount"),
@@ -259,7 +354,45 @@
     confirmDialogMessage: byId("confirmDialogMessage"),
     confirmCancelButton: byId("confirmCancelButton"),
     confirmAcceptButton: byId("confirmAcceptButton"),
+    adminIdentityLabel: byId("adminIdentityLabel"),
+    collectionsPanel: byId("collectionsPanel"),
+    accountsPanel: byId("accountsPanel"),
+    departmentsPanel: byId("departmentsPanel"),
+    refreshUsersButton: byId("refreshUsersButton"),
+    openCreateUserButton: byId("openCreateUserButton"),
+    usersBody: byId("usersBody"),
+    usersEmpty: byId("usersEmpty"),
+    usersCount: byId("usersCount"),
+    usersStatus: byId("usersStatus"),
+    refreshDepartmentsButton: byId("refreshDepartmentsButton"),
+    departmentsBody: byId("departmentsBody"),
+    departmentsEmpty: byId("departmentsEmpty"),
+    departmentsCount: byId("departmentsCount"),
+    departmentsStatus: byId("departmentsStatus"),
+    createDepartmentForm: byId("createDepartmentForm"),
+    departmentName: byId("departmentName"),
+    departmentSlug: byId("departmentSlug"),
+    createDepartmentSubmit: byId("createDepartmentSubmit"),
+    departmentFormStatus: byId("departmentFormStatus"),
+    accountDialog: byId("accountDialog"),
+    accountForm: byId("accountForm"),
+    accountDialogKicker: byId("accountDialogKicker"),
+    accountDialogTitle: byId("accountDialogTitle"),
+    accountUsername: byId("accountUsername"),
+    accountUsernameHelp: byId("accountUsernameHelp"),
+    accountPassword: byId("accountPassword"),
+    accountPasswordLabel: byId("accountPasswordLabel"),
+    accountPasswordHelp: byId("accountPasswordHelp"),
+    accountRole: byId("accountRole"),
+    accountActiveWrap: byId("accountActiveWrap"),
+    accountActive: byId("accountActive"),
+    accountDepartmentChoices: byId("accountDepartmentChoices"),
+    accountDepartmentsEmpty: byId("accountDepartmentsEmpty"),
+    accountFormStatus: byId("accountFormStatus"),
+    accountSubmit: byId("accountSubmit"),
   };
+
+  const adminTabs = [...document.querySelectorAll("[data-admin-panel]")];
 
   const settingsControls = {
     embedding_provider: byId("settingEmbeddingProvider"),
@@ -472,12 +605,28 @@
     if (typeof secondary === "string" && secondary) {
       return secondary;
     }
+    if (typeof payload?.error === "string" && payload.error) {
+      return payload.error;
+    }
     const topLevel = payload?.message;
     if (typeof topLevel === "string" && topLevel) {
       return topLevel;
     }
+    const detail = payload?.detail;
+    if (typeof detail === "string" && detail) {
+      return detail;
+    }
     if (status === 401) {
-      return "访问密钥无效或权限不足。";
+      return "登录已失效或凭据不正确，请重新登录。";
+    }
+    if (status === 403) {
+      return "当前账号无权执行此操作。";
+    }
+    if (status === 404) {
+      return "请求的管理资源不存在。";
+    }
+    if (status === 409) {
+      return "操作与现有账号或部门冲突。";
     }
     if (status === 503) {
       return "管理员界面当前已禁用。";
@@ -486,13 +635,19 @@
   }
 
   async function apiRequest(path, options = {}) {
-    if (!state.accessKey) {
-      throw new ApiError("当前没有可用的访问密钥。", 401, { sessionExpired: true });
+    const token = Object.prototype.hasOwnProperty.call(options, "token")
+      ? options.token
+      : state.sessionToken;
+    const requiresAuth = options.auth !== false;
+    if (requiresAuth && !token) {
+      throw new ApiError("当前没有可用的登录会话。", 401, { sessionExpired: true });
     }
 
     const headers = new Headers(options.headers || {});
     headers.set("Accept", "application/json");
-    headers.set("Authorization", `Bearer ${state.accessKey}`);
+    if (token) {
+      headers.set("Authorization", `Bearer ${token}`);
+    }
 
     let requestBody = options.body;
     if (
@@ -507,14 +662,17 @@
 
     let response;
     try {
-      response = await fetch(`${API_ROOT}${path}`, {
+      response = await fetch(`${options.root || API_ROOT}${path}`, {
         method: options.method || "GET",
         headers,
         body: requestBody,
         signal: options.signal,
         cache: "no-store",
       });
-    } catch {
+    } catch (error) {
+      if (error?.name === "AbortError") {
+        throw error;
+      }
       throw new ApiError("无法连接管理 API，请检查 kb-server 是否在线。");
     }
 
@@ -529,12 +687,17 @@
     }
 
     if (!response.ok) {
-      const sessionExpired = response.status === 401 && options.expireSession !== false;
+      const sessionExpired = Boolean(
+        response.status === 401 &&
+        requiresAuth &&
+        token &&
+        options.expireSession !== false,
+      );
       const error = new ApiError(extractApiMessage(payload, response.status), response.status, {
         sessionExpired,
       });
       if (sessionExpired) {
-        endSession("访问密钥已失效，请重新验证。", "error");
+        endSession("登录已失效，请重新登录。", "error");
       }
       throw error;
     }
@@ -542,43 +705,169 @@
     return payload;
   }
 
+  async function revokeSessionToken(token) {
+    if (!token) {
+      return true;
+    }
+    try {
+      await apiRequest("/logout", {
+        root: AUTH_ROOT,
+        method: "POST",
+        token,
+        auth: true,
+        expireSession: false,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function setSignInBusy(busy) {
+    elements.usernameInput.disabled = busy;
+    elements.passwordInput.disabled = busy;
+    setButtonBusy(elements.signInSubmit, busy);
+  }
+
+  function showSignInError(message) {
+    elements.signInError.textContent = message;
+    elements.signInError.hidden = false;
+    showFeedback(message, "error", true);
+  }
+
+  function signInFailureMessage(error, { credentialsSubmitted = false } = {}) {
+    if (credentialsSubmitted && error.status === 401) {
+      return "用户名或密码错误。";
+    }
+    if (error.status === 401) {
+      return "登录会话无效或已过期，请重新登录。";
+    }
+    if (error.status === 403) {
+      return error.message || "该账号没有管理员权限。";
+    }
+    if (error.status === 503) {
+      return "管理员界面当前已禁用。";
+    }
+    return error.message || "登录失败，请稍后重试。";
+  }
+
   async function handleSignIn(event) {
     event.preventDefault();
+    if (state.authenticating) {
+      return;
+    }
     elements.signInError.hidden = true;
-    const candidate = elements.accessKeyInput.value;
-    if (!candidate) {
-      elements.signInError.textContent = "请输入管理员访问密钥。";
-      elements.signInError.hidden = false;
-      elements.accessKeyInput.focus();
+    const username = elements.usernameInput.value.trim();
+    const password = elements.passwordInput.value;
+
+    if (!username) {
+      showSignInError("请输入用户名。");
+      elements.usernameInput.focus();
+      return;
+    }
+    if (!password) {
+      showSignInError("请输入密码。");
+      elements.passwordInput.focus();
       return;
     }
 
-    elements.accessKeyInput.value = "";
-    state.accessKey = candidate;
-    elements.accessKeyInput.disabled = true;
-    setButtonBusy(elements.signInSubmit, true);
-    setSessionStatus("正在验证", "idle");
+    state.authenticating = true;
+    elements.passwordInput.value = "";
+    setSignInBusy(true);
+    setSessionStatus("正在登录", "idle");
 
+    let issuedToken = null;
+    let signedIn = false;
     try {
-      const settings = await apiRequest("/settings", { expireSession: false });
-      state.settings = normalizeSettings(settings);
+      const login = await apiRequest("/login", {
+        root: AUTH_ROOT,
+        method: "POST",
+        auth: false,
+        expireSession: false,
+        body: { username, password },
+      });
+      issuedToken = typeof login?.token === "string" ? login.token : "";
+      if (!issuedToken) {
+        throw new ApiError("登录响应缺少会话凭据。", 502);
+      }
+
+      state.sessionToken = issuedToken;
+      const principal = normalizePrincipal(await apiRequest("/me", {
+        root: AUTH_ROOT,
+        expireSession: false,
+      }));
+      if (!principal) {
+        throw new ApiError("登录响应中的账号资料无效。", 502);
+      }
+      if (!isAdminPrincipal(principal)) {
+        throw new ApiError("该账号已停用或没有管理员权限，无法进入管理台。", 403);
+      }
+
+      persistSessionToken(issuedToken);
+      state.principal = principal;
       await enterAdminView();
+      signedIn = true;
+      elements.passwordInput.value = "";
     } catch (error) {
-      state.accessKey = null;
-      setSessionStatus("验证失败", "error");
-      const message =
-        error.status === 401
-          ? "访问密钥无效或权限不足。"
-          : error.status === 503
-            ? "管理员界面当前已禁用。"
-            : error.message;
+      if (issuedToken && !signedIn) {
+        await revokeSessionToken(issuedToken);
+      }
+      removeStoredSessionToken();
+      state.sessionToken = null;
+      state.principal = null;
+      setSessionStatus("登录失败", "error");
+      const message = signInFailureMessage(error, { credentialsSubmitted: !issuedToken });
       elements.signInError.textContent = message;
       elements.signInError.hidden = false;
       showFeedback(message, "error", true);
-      elements.accessKeyInput.focus();
     } finally {
-      elements.accessKeyInput.disabled = false;
-      setButtonBusy(elements.signInSubmit, false);
+      state.authenticating = false;
+      setSignInBusy(false);
+      if (!state.principal) {
+        (username ? elements.passwordInput : elements.usernameInput).focus();
+      }
+    }
+  }
+
+  async function restoreStoredSession() {
+    const storedToken = readStoredSessionToken();
+    if (!storedToken) {
+      elements.usernameInput.focus();
+      return;
+    }
+
+    state.sessionToken = storedToken;
+    setSignInBusy(true);
+    setSessionStatus("正在恢复", "idle");
+
+    try {
+      const principal = normalizePrincipal(await apiRequest("/me", {
+        root: AUTH_ROOT,
+        expireSession: false,
+      }));
+      if (!principal) {
+        throw new ApiError("已保存会话的账号资料无效。", 401);
+      }
+      if (!isAdminPrincipal(principal)) {
+        throw new ApiError("该账号已停用或没有管理员权限，无法进入管理台。", 403);
+      }
+      state.principal = principal;
+      await enterAdminView();
+    } catch (error) {
+      await revokeSessionToken(storedToken);
+      removeStoredSessionToken();
+      state.sessionToken = null;
+      state.principal = null;
+      setSessionStatus("等待登录", "idle");
+      const message = signInFailureMessage(error);
+      if (error.status !== 401) {
+        showFeedback(message, "error", true);
+      }
+    } finally {
+      setSignInBusy(false);
+      if (!state.principal) {
+        elements.usernameInput.focus();
+      }
     }
   }
 
@@ -590,7 +879,23 @@
     elements.refreshCollectionsButton.disabled = false;
     elements.createCollectionSubmit.disabled = false;
     elements.collectionName.disabled = false;
-    setSessionStatus("已连接", "connected");
+    elements.refreshUsersButton.disabled = false;
+    elements.openCreateUserButton.disabled = false;
+    elements.refreshDepartmentsButton.disabled = false;
+    elements.departmentName.disabled = false;
+    elements.departmentSlug.disabled = false;
+    elements.createDepartmentSubmit.disabled = false;
+    elements.accountUsername.disabled = false;
+    elements.accountPassword.disabled = false;
+    elements.accountRole.disabled = false;
+    elements.accountActive.disabled = false;
+    elements.accountSubmit.disabled = false;
+
+    const username = state.principal?.username || "管理员";
+    elements.adminIdentityLabel.textContent = `管理员 · ${username}`;
+    elements.sessionStatus.title = `当前登录：${username}（管理员）`;
+    setSessionStatus(`管理员 · ${username}`, "connected");
+    setAdminPanel("collections");
 
     try {
       const collections = await fetchCollections();
@@ -599,9 +904,9 @@
       if (collections.length > 0) {
         await selectCollection(collections[0].name);
       } else {
-        clearCollectionSelection("尚未创建集合。先创建一个集合以开始管理文档。");
+        clearCollectionSelection("尚未创建集合。先创建一个公司集合以开始管理文档。");
       }
-      showFeedback("已连接管理 API。", "success");
+      showFeedback("已登录公司知识库管理台。", "success");
     } catch (error) {
       if (error.sessionExpired) {
         throw error;
@@ -612,11 +917,15 @@
   }
 
   function endSession(message = "已退出管理界面。", tone = "info") {
-    state.accessKey = null;
+    removeStoredSessionToken();
+    state.sessionToken = null;
+    state.principal = null;
     state.collectionRequestToken += 1;
     state.documentRequestToken += 1;
     state.chunkRequestToken += 1;
     state.searchRequestToken += 1;
+    state.usersRequestToken += 1;
+    state.departmentsRequestToken += 1;
     if (state.confirmResolver) {
       state.confirmResolver(false);
     }
@@ -626,22 +935,30 @@
     closeDialog(elements.documentDialog);
     closeDialog(elements.uploadDialog);
     closeDialog(elements.embeddingResultDialog);
+    closeDialog(elements.accountDialog);
     closeDialog(elements.confirmDialog);
 
     elements.adminView.hidden = true;
     elements.authView.hidden = false;
     elements.openSettingsButton.disabled = true;
     elements.logoutButton.disabled = true;
-    setSessionStatus("等待验证", "idle");
+    elements.adminIdentityLabel.textContent = "管理员";
+    elements.sessionStatus.removeAttribute("title");
+    setSessionStatus("等待登录", "idle");
     elements.signInError.hidden = true;
-    elements.accessKeyInput.value = "";
-    elements.accessKeyInput.disabled = false;
+    elements.usernameInput.value = "";
+    elements.passwordInput.value = "";
+    elements.usernameInput.disabled = false;
+    elements.passwordInput.disabled = false;
     setButtonBusy(elements.signInSubmit, false);
 
     elements.collectionList.replaceChildren();
     elements.documentsBody.replaceChildren();
     elements.searchResultsList.replaceChildren();
     elements.chunkList.replaceChildren();
+    elements.usersBody.replaceChildren();
+    elements.departmentsBody.replaceChildren();
+    elements.accountDepartmentChoices.replaceChildren();
     elements.collectionsCount.textContent = "0";
     elements.collectionsEmpty.hidden = false;
     elements.collectionsEmpty.textContent = "登录后读取集合。";
@@ -656,10 +973,15 @@
     elements.loadMoreChunksButton.hidden = true;
     elements.selectedDocumentSummary.hidden = true;
     elements.selectedCollectionName.textContent = "未选择集合";
-    elements.selectedCollectionMeta.textContent = "从左侧集合索引中选择一个集合。";
+    elements.selectedCollectionMeta.textContent = "从左侧公司集合索引中选择一个集合。";
     elements.selectedCollectionPoints.textContent = "—";
     elements.selectedCollectionVector.textContent = "—";
     elements.documentsPageLabel.textContent = "第 1 页";
+    elements.usersCount.textContent = "尚未读取账号。";
+    elements.usersEmpty.hidden = true;
+    elements.departmentsCount.textContent = "尚未读取部门。";
+    elements.departmentsEmpty.hidden = true;
+    elements.accountDepartmentsEmpty.hidden = true;
 
     state.settings = null;
     state.collections = [];
@@ -674,6 +996,17 @@
     state.chunkFocusIndex = null;
     state.searchSpec = null;
     state.settingsBusy = false;
+    state.adminPanel = "collections";
+    state.users = [];
+    state.departments = [];
+    state.usersLoaded = false;
+    state.departmentsLoaded = false;
+    state.accountEditing = null;
+    state.accountBusy = false;
+    state.departmentBusy = false;
+    state.authenticating = false;
+    state.loggingOut = false;
+    setAdminPanel("collections");
 
     clearSettingsSensitiveControls();
     clearPrivateFormValues();
@@ -682,20 +1015,27 @@
     setStatus(elements.documentsStatus, "");
     setStatus(elements.searchStatus, "");
     setStatus(elements.chunkStatus, "");
+    setStatus(elements.usersStatus, "");
+    setStatus(elements.departmentsStatus, "");
+    setStatus(elements.departmentFormStatus, "");
     showFeedback(message, tone);
-    elements.accessKeyInput.focus();
+    elements.usernameInput.focus();
   }
 
   function clearPrivateFormValues() {
+    elements.signInForm.reset();
     elements.createCollectionForm.reset();
     elements.documentForm.reset();
     elements.uploadForm.reset();
     elements.manualDocumentForm.reset();
     elements.searchForm.reset();
+    elements.accountForm.reset();
+    elements.createDepartmentForm.reset();
     elements.searchTopK.value = "10";
     setStatus(elements.documentFormStatus, "");
     setStatus(elements.uploadFormStatus, "");
     setStatus(elements.settingsFormStatus, "");
+    setStatus(elements.accountFormStatus, "");
   }
 
   function disableWorkspaceControls() {
@@ -719,6 +1059,17 @@
       elements.documentsPreviousButton,
       elements.documentsNextButton,
       elements.loadMoreChunksButton,
+      elements.refreshUsersButton,
+      elements.openCreateUserButton,
+      elements.refreshDepartmentsButton,
+      elements.departmentName,
+      elements.departmentSlug,
+      elements.createDepartmentSubmit,
+      elements.accountUsername,
+      elements.accountPassword,
+      elements.accountRole,
+      elements.accountActive,
+      elements.accountSubmit,
     ];
     for (const control of controls) {
       control.disabled = true;
@@ -814,7 +1165,7 @@
     } finally {
       if (options.fromButton) {
         setButtonBusy(elements.refreshCollectionsButton, false);
-        elements.refreshCollectionsButton.disabled = !state.accessKey;
+        elements.refreshCollectionsButton.disabled = !state.sessionToken;
       }
     }
   }
@@ -1904,7 +2255,7 @@
   }
 
   async function openSettings() {
-    if (!state.accessKey) {
+    if (!state.sessionToken || !isAdminPrincipal(state.principal)) {
       return;
     }
     setButtonBusy(elements.openSettingsButton, true);
@@ -1920,7 +2271,7 @@
       }
     } finally {
       setButtonBusy(elements.openSettingsButton, false);
-      elements.openSettingsButton.disabled = !state.accessKey;
+      elements.openSettingsButton.disabled = !state.sessionToken;
     }
   }
 
@@ -2475,6 +2826,471 @@
     }
   }
 
+  function setAdminPanel(panel, focus = false) {
+    const panels = {
+      collections: elements.collectionsPanel,
+      accounts: elements.accountsPanel,
+      departments: elements.departmentsPanel,
+    };
+    if (!panels[panel]) {
+      return;
+    }
+    state.adminPanel = panel;
+    for (const tab of adminTabs) {
+      const selected = tab.dataset.adminPanel === panel;
+      tab.setAttribute("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      if (selected && focus) {
+        tab.focus();
+      }
+    }
+    for (const [name, section] of Object.entries(panels)) {
+      section.hidden = name !== panel;
+    }
+    if (state.sessionToken && isAdminPrincipal(state.principal)) {
+      if (panel === "accounts") {
+        void loadUsers();
+      } else if (panel === "departments") {
+        void loadDepartments();
+      }
+    }
+  }
+
+  function renderUsers() {
+    elements.usersBody.replaceChildren();
+    const users = state.users;
+    const enabled = users.filter((user) => user.active).length;
+    elements.usersCount.textContent = users.length
+      ? `${users.length} 个账号 · ${enabled} 个启用`
+      : "暂无账号。";
+    elements.usersEmpty.hidden = users.length > 0;
+    elements.usersEmpty.textContent = "尚未创建用户账号。";
+
+    for (const user of users) {
+      const row = document.createElement("tr");
+      if (samePrincipalId(user.id, state.principal?.id)) {
+        row.dataset.currentAccount = "true";
+      }
+
+      const accountCell = document.createElement("td");
+      accountCell.append(createTextElement("span", "mobile-label", "账号"));
+      const account = createTextElement("div", "account-name-cell");
+      account.append(createTextElement("strong", "", user.username));
+      const accountMeta = createTextElement("span", "account-meta", `ID ${valueOrDash(user.id)}`);
+      account.append(accountMeta);
+      if (samePrincipalId(user.id, state.principal?.id)) {
+        account.append(createTextElement("span", "current-account-badge", "当前账号"));
+      }
+      accountCell.append(account);
+
+      const roleCell = document.createElement("td");
+      roleCell.append(createTextElement("span", "mobile-label", "角色"));
+      const role = createTextElement(
+        "span",
+        "status-badge",
+        user.role === "admin" ? "管理员" : "普通用户",
+      );
+      role.dataset.tone = user.role === "admin" ? "accent" : "neutral";
+      roleCell.append(role);
+
+      const statusCell = document.createElement("td");
+      statusCell.append(createTextElement("span", "mobile-label", "状态"));
+      const status = createTextElement("span", "status-badge", user.active ? "已启用" : "已停用");
+      status.dataset.tone = user.active ? "success" : "muted";
+      statusCell.append(status);
+
+      const departmentsCell = document.createElement("td");
+      departmentsCell.append(createTextElement("span", "mobile-label", "部门归属"));
+      const departments = createTextElement("div", "department-tags");
+      if (user.departments.length === 0) {
+        departments.append(createTextElement("span", "muted-value", "未分配"));
+      } else {
+        for (const department of user.departments) {
+          const tag = createTextElement("span", "tag", department.name);
+          tag.title = department.slug;
+          departments.append(tag);
+        }
+      }
+      departmentsCell.append(departments);
+
+      const actionsCell = document.createElement("td");
+      actionsCell.append(createTextElement("span", "mobile-label", "操作"));
+      const actions = createTextElement("div", "row-actions");
+      const editButton = createTextElement("button", "text-button", "编辑账号");
+      editButton.type = "button";
+      editButton.addEventListener("click", () => {
+        void openAccountDialog(user);
+      });
+      actions.append(editButton);
+      actionsCell.append(actions);
+
+      row.append(accountCell, roleCell, statusCell, departmentsCell, actionsCell);
+      elements.usersBody.append(row);
+    }
+  }
+
+  function renderDepartments() {
+    elements.departmentsBody.replaceChildren();
+    elements.departmentsCount.textContent = state.departments.length
+      ? `${state.departments.length} 个部门`
+      : "暂无部门。";
+    elements.departmentsEmpty.hidden = state.departments.length > 0;
+
+    for (const department of state.departments) {
+      const row = document.createElement("tr");
+
+      const nameCell = document.createElement("td");
+      nameCell.append(createTextElement("span", "mobile-label", "名称"));
+      nameCell.append(createTextElement("span", "department-name", department.name));
+
+      const slugCell = document.createElement("td");
+      slugCell.append(createTextElement("span", "mobile-label", "标识"));
+      slugCell.append(createTextElement("code", "department-slug", department.slug));
+
+      row.append(nameCell, slugCell);
+      elements.departmentsBody.append(row);
+    }
+  }
+
+  async function loadUsers({ force = false } = {}) {
+    if (!state.sessionToken || !isAdminPrincipal(state.principal)) {
+      return false;
+    }
+    if (state.usersLoaded && !force) {
+      renderUsers();
+      return true;
+    }
+
+    const requestToken = ++state.usersRequestToken;
+    elements.refreshUsersButton.disabled = true;
+    setStatus(elements.usersStatus, "正在读取账号…");
+    try {
+      const payload = await apiRequest("/users");
+      if (requestToken !== state.usersRequestToken) {
+        return false;
+      }
+      const source = Array.isArray(payload?.users) ? payload.users : [];
+      state.users = source.map(normalizePrincipal).filter(Boolean);
+      state.usersLoaded = true;
+      renderUsers();
+      setStatus(elements.usersStatus, `已读取 ${state.users.length} 个账号。`, "success");
+      return true;
+    } catch (error) {
+      if (requestToken !== state.usersRequestToken) {
+        return false;
+      }
+      state.usersLoaded = false;
+      if (!error.sessionExpired) {
+        reportError(elements.usersStatus, error, "账号读取失败：");
+        if (state.users.length === 0) {
+          elements.usersEmpty.hidden = false;
+          elements.usersEmpty.textContent = "账号读取失败，请稍后重试。";
+        }
+      }
+      return false;
+    } finally {
+      if (requestToken === state.usersRequestToken) {
+        elements.refreshUsersButton.disabled = !state.sessionToken;
+      }
+    }
+  }
+
+  async function loadDepartments({ force = false } = {}) {
+    if (!state.sessionToken || !isAdminPrincipal(state.principal)) {
+      return false;
+    }
+    if (state.departmentsLoaded && !force) {
+      renderDepartments();
+      return true;
+    }
+
+    const requestToken = ++state.departmentsRequestToken;
+    elements.refreshDepartmentsButton.disabled = true;
+    setStatus(elements.departmentsStatus, "正在读取部门…");
+    try {
+      const payload = await apiRequest("/departments");
+      if (requestToken !== state.departmentsRequestToken) {
+        return false;
+      }
+      const source = Array.isArray(payload?.departments) ? payload.departments : [];
+      state.departments = source.map(normalizeDepartment).filter(Boolean);
+      state.departmentsLoaded = true;
+      renderDepartments();
+      setStatus(elements.departmentsStatus, `已读取 ${state.departments.length} 个部门。`, "success");
+      return true;
+    } catch (error) {
+      if (requestToken !== state.departmentsRequestToken) {
+        return false;
+      }
+      state.departmentsLoaded = false;
+      if (!error.sessionExpired) {
+        reportError(elements.departmentsStatus, error, "部门读取失败：");
+        if (state.departments.length === 0) {
+          elements.departmentsEmpty.hidden = false;
+          elements.departmentsEmpty.textContent = "部门读取失败，请稍后重试。";
+        }
+      }
+      return false;
+    } finally {
+      if (requestToken === state.departmentsRequestToken) {
+        elements.refreshDepartmentsButton.disabled = !state.sessionToken;
+      }
+    }
+  }
+
+  function renderAccountDepartmentChoices(selectedSlugs = []) {
+    const selected = new Set(selectedSlugs);
+    elements.accountDepartmentChoices.replaceChildren();
+    const departments = [...state.departments].sort((left, right) =>
+      left.name.localeCompare(right.name, "zh-CN")
+    );
+    elements.accountDepartmentsEmpty.hidden = departments.length > 0;
+
+    for (const department of departments) {
+      const label = createTextElement("label", "department-check");
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.className = "account-department-checkbox";
+      input.value = department.slug;
+      input.dataset.departmentSlug = department.slug;
+      input.checked = selected.has(department.slug);
+      const copy = createTextElement("span", "department-check-copy");
+      copy.append(createTextElement("strong", "", department.name));
+      copy.append(createTextElement("small", "", department.slug));
+      label.append(input, copy);
+      elements.accountDepartmentChoices.append(label);
+    }
+  }
+
+  function readAccountDepartments() {
+    return [...elements.accountDepartmentChoices.querySelectorAll("input[type='checkbox']:checked")]
+      .map((input) => input.value)
+      .filter(Boolean);
+  }
+
+  async function openAccountDialog(account = null) {
+    if (!state.sessionToken || !isAdminPrincipal(state.principal) || state.accountBusy) {
+      return;
+    }
+    state.accountBusy = true;
+    setButtonBusy(elements.openCreateUserButton, true);
+    try {
+      if (!state.departmentsLoaded && !(await loadDepartments())) {
+        return;
+      }
+      const editing = account ? normalizePrincipal(account) : null;
+      state.accountEditing = editing;
+      elements.accountForm.reset();
+      elements.accountUsername.readOnly = Boolean(editing);
+      elements.accountUsername.value = editing?.username || "";
+      elements.accountPassword.value = "";
+      elements.accountPassword.required = !editing;
+      elements.accountPassword.minLength = MIN_PASSWORD_CHARS;
+      elements.accountPasswordLabel.textContent = editing ? "新密码（可选）" : "初始密码";
+      elements.accountPasswordHelp.textContent = editing
+        ? `留空表示保持现有密码不变；新密码至少 ${MIN_PASSWORD_CHARS} 个字符。`
+        : `至少 ${MIN_PASSWORD_CHARS} 个字符。`;
+      elements.accountRole.value = editing?.role || "user";
+      elements.accountActiveWrap.hidden = !editing;
+      elements.accountActive.checked = editing?.active !== false;
+      elements.accountDialogKicker.textContent = editing ? "编辑账号" : "新建账号";
+      elements.accountDialogTitle.textContent = editing ? "更新用户账号" : "创建用户账号";
+      elements.accountSubmit.textContent = editing ? "保存修改" : "创建账号";
+      renderAccountDepartmentChoices(editing?.departments?.map((department) => department.slug) || []);
+      setStatus(elements.accountFormStatus, "");
+      openDialog(elements.accountDialog);
+      elements.accountUsername.focus();
+    } finally {
+      state.accountBusy = false;
+      setButtonBusy(elements.openCreateUserButton, false);
+    }
+  }
+
+  async function handleAccountSubmit(event) {
+    event.preventDefault();
+    if (state.accountBusy || !isAdminPrincipal(state.principal)) {
+      return;
+    }
+    const editing = state.accountEditing;
+    const username = elements.accountUsername.value.trim();
+    const password = elements.accountPassword.value;
+    const role = elements.accountRole.value === "admin" ? "admin" : "user";
+    const departments = readAccountDepartments();
+
+    if (!editing && !username) {
+      reportMessage(elements.accountFormStatus, "请输入用户名。", "error");
+      elements.accountUsername.focus();
+      return;
+    }
+    if (!editing && !password) {
+      reportMessage(elements.accountFormStatus, "新账号必须设置密码。", "error");
+      elements.accountPassword.focus();
+      return;
+    }
+    if (password && Array.from(password).length < MIN_PASSWORD_CHARS) {
+      reportMessage(
+        elements.accountFormStatus,
+        `密码至少需要 ${MIN_PASSWORD_CHARS} 个字符。`,
+        "error",
+      );
+      elements.accountPassword.focus();
+      return;
+    }
+
+    const sessionToken = state.sessionToken;
+    state.accountBusy = true;
+    setButtonBusy(elements.accountSubmit, true);
+    setStatus(elements.accountFormStatus, editing ? "正在保存账号…" : "正在创建账号…");
+    try {
+      let payload;
+      let response;
+      if (editing) {
+        payload = {
+          role,
+          active: elements.accountActive.checked,
+          departments,
+        };
+        if (password) {
+          payload.password = password;
+        }
+        response = await apiRequest(`/users/${encodeURIComponent(String(editing.id))}`, {
+          method: "PATCH",
+          body: payload,
+        });
+      } else {
+        payload = { username, password, role, departments };
+        response = await apiRequest("/users", {
+          method: "POST",
+          body: payload,
+        });
+      }
+
+      if (state.sessionToken !== sessionToken) {
+        return;
+      }
+      const saved = normalizePrincipal(response);
+      if (!saved) {
+        throw new ApiError("账号保存成功，但响应中的账号资料无效。", 502);
+      }
+      const index = state.users.findIndex((user) => samePrincipalId(user.id, saved.id));
+      if (index >= 0) {
+        state.users[index] = saved;
+      } else {
+        state.users.push(saved);
+      }
+      state.usersLoaded = true;
+      renderUsers();
+
+      if (samePrincipalId(saved.id, state.principal.id)) {
+        state.principal = saved;
+        if (password) {
+          await revokeSessionToken(state.sessionToken);
+          endSession("密码已更新，请使用新密码重新登录。", "info");
+          return;
+        }
+        elements.adminIdentityLabel.textContent = `管理员 · ${saved.username}`;
+        elements.sessionStatus.title = `当前登录：${saved.username}（管理员）`;
+        if (!isAdminPrincipal(saved)) {
+          await revokeSessionToken(state.sessionToken);
+          endSession("当前账号已停用或失去管理员角色，服务器会话已退出。", "warning");
+          return;
+        }
+        setSessionStatus(`管理员 · ${saved.username}`, "connected");
+      }
+
+      closeDialog(elements.accountDialog);
+      state.accountEditing = null;
+      setStatus(elements.usersStatus, editing ? "账号已更新。" : "账号已创建。", "success");
+      showFeedback(editing ? "账号已更新。" : "账号已创建。", "success");
+    } catch (error) {
+      if (!error.sessionExpired) {
+        reportError(elements.accountFormStatus, error, editing ? "账号更新失败：" : "账号创建失败：");
+      }
+    } finally {
+      state.accountBusy = false;
+      setButtonBusy(elements.accountSubmit, false);
+    }
+  }
+
+  async function handleCreateDepartment(event) {
+    event.preventDefault();
+    if (state.departmentBusy || !isAdminPrincipal(state.principal)) {
+      return;
+    }
+    const name = elements.departmentName.value.trim();
+    const slug = elements.departmentSlug.value.trim();
+    if (!name) {
+      reportMessage(elements.departmentFormStatus, "请输入部门名称。", "error");
+      elements.departmentName.focus();
+      return;
+    }
+    if (!slug) {
+      reportMessage(elements.departmentFormStatus, "请输入部门标识。", "error");
+      elements.departmentSlug.focus();
+      return;
+    }
+
+    const sessionToken = state.sessionToken;
+    state.departmentBusy = true;
+    setButtonBusy(elements.createDepartmentSubmit, true);
+    setStatus(elements.departmentFormStatus, "正在创建部门…");
+    try {
+      const response = await apiRequest("/departments", {
+        method: "POST",
+        body: { slug, name },
+      });
+      if (state.sessionToken !== sessionToken) {
+        return;
+      }
+      const department = normalizeDepartment(response);
+      if (!department) {
+        throw new ApiError("部门创建成功，但响应中的部门资料无效。", 502);
+      }
+      const index = state.departments.findIndex((item) => item.slug === department.slug);
+      if (index >= 0) {
+        state.departments[index] = department;
+      } else {
+        state.departments.push(department);
+      }
+      state.departmentsLoaded = true;
+      renderDepartments();
+      elements.createDepartmentForm.reset();
+      setStatus(elements.departmentFormStatus, "部门已创建。", "success");
+      setStatus(
+        elements.departmentsStatus,
+        `部门已创建；当前 ${state.departments.length} 个部门。`,
+        "success",
+      );
+      showFeedback("部门已创建，可在账号归属中选择。", "success");
+      elements.departmentName.focus();
+    } catch (error) {
+      if (!error.sessionExpired) {
+        reportError(elements.departmentFormStatus, error, "部门创建失败：");
+      }
+    } finally {
+      state.departmentBusy = false;
+      setButtonBusy(elements.createDepartmentSubmit, false);
+    }
+  }
+
+  async function handleLogout() {
+    if (state.loggingOut) {
+      return;
+    }
+    state.loggingOut = true;
+    const token = state.sessionToken;
+    elements.logoutButton.disabled = true;
+    elements.openSettingsButton.disabled = true;
+    setSessionStatus("正在退出", "idle");
+    const revoked = await revokeSessionToken(token);
+    state.loggingOut = false;
+    if (revoked) {
+      endSession("已安全退出，服务器会话与本地凭据均已清除。", "info");
+    } else {
+      endSession("本地凭据已清除，但服务器退出请求未完成；该会话将在服务端到期后失效。", "warning");
+    }
+  }
+
   function reportError(target, error, prefix = "") {
     const message = `${prefix}${error.message}`;
     setStatus(target, message, "error");
@@ -2489,7 +3305,7 @@
   function bindEvents() {
     elements.signInForm.addEventListener("submit", handleSignIn);
     elements.logoutButton.addEventListener("click", () => {
-      endSession("已退出；当前页面中的私有数据已清除。", "info");
+      void handleLogout();
     });
     elements.feedbackDismiss.addEventListener("click", () => {
       elements.feedback.hidden = true;
@@ -2497,6 +3313,40 @@
     elements.openSettingsButton.addEventListener("click", () => {
       void openSettings();
     });
+
+    for (const tab of adminTabs) {
+      tab.addEventListener("click", () => setAdminPanel(tab.dataset.adminPanel));
+    }
+    const adminTablist = adminTabs[0]?.closest('[role="tablist"]');
+    adminTablist?.addEventListener("keydown", (event) => {
+      const index = adminTabs.indexOf(document.activeElement);
+      if (index < 0) {
+        return;
+      }
+      const count = adminTabs.length;
+      const next = {
+        ArrowLeft: (index - 1 + count) % count,
+        ArrowRight: (index + 1) % count,
+        Home: 0,
+        End: count - 1,
+      }[event.key];
+      if (next !== undefined) {
+        event.preventDefault();
+        setAdminPanel(adminTabs[next].dataset.adminPanel, true);
+      }
+    });
+
+    elements.refreshUsersButton.addEventListener("click", () => {
+      void loadUsers({ force: true });
+    });
+    elements.openCreateUserButton.addEventListener("click", () => {
+      void openAccountDialog();
+    });
+    elements.refreshDepartmentsButton.addEventListener("click", () => {
+      void loadDepartments({ force: true });
+    });
+    elements.createDepartmentForm.addEventListener("submit", handleCreateDepartment);
+    elements.accountForm.addEventListener("submit", handleAccountSubmit);
 
     elements.refreshCollectionsButton.addEventListener("click", () => {
       void refreshCollections({ chooseFirst: true, fromButton: true });
@@ -2587,7 +3437,7 @@
     for (const button of document.querySelectorAll("[data-close-dialog]")) {
       button.addEventListener("click", () => {
         const dialog = document.getElementById(button.dataset.closeDialog);
-        if (dialog) {
+        if (dialog && !(dialog === elements.accountDialog && state.accountBusy)) {
           closeDialog(dialog);
         }
       });
@@ -2610,6 +3460,18 @@
         secret.input.disabled = false;
         secret.clear.checked = false;
       }
+    });
+
+    elements.accountDialog.addEventListener("cancel", (event) => {
+      if (state.accountBusy) {
+        event.preventDefault();
+      }
+    });
+    elements.accountDialog.addEventListener("close", () => {
+      elements.accountPassword.value = "";
+      elements.accountUsername.readOnly = false;
+      state.accountEditing = null;
+      setStatus(elements.accountFormStatus, "");
     });
 
     elements.confirmCancelButton.addEventListener("click", () => {
@@ -2635,8 +3497,13 @@
     bindEvents();
     disableWorkspaceControls();
     clearSettingsSensitiveControls();
-    setSessionStatus("等待验证", "idle");
-    elements.accessKeyInput.focus();
+    setSessionStatus("等待登录", "idle");
+    const storedToken = readStoredSessionToken();
+    if (storedToken) {
+      void restoreStoredSession();
+    } else {
+      elements.usernameInput.focus();
+    }
   }
 
   initialize();

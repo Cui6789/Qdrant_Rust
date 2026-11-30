@@ -1,4 +1,4 @@
-# Starts Qdrant (if needed), builds the Yew/WASM frontend when missing, then
+# Starts Qdrant (if needed), builds the Yew/WASM frontend when stale, then
 # launches kb-server with the workbench listener. For local development only.
 param(
     [ValidateRange(1, 65535)][int]$Port = 8090,
@@ -23,9 +23,19 @@ if (-not $cargoCommand) {
 # 1. Qdrant (idempotent).
 powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "start-qdrant.ps1")
 
-# 2. Build the frontend if the bundle is missing.
-$distIndex = Join-Path $RepoRoot "crates\kb-dashboard-ui\dist\index.html"
-if (-not (Test-Path $distIndex)) {
+# 2. Refresh the local bundle after frontend or shared API type changes.
+$uiDir = Join-Path $RepoRoot "crates\kb-dashboard-ui"
+$sharedDir = Join-Path $RepoRoot "crates\kb-dashboard-types"
+$dist = Get-Item -LiteralPath (Join-Path $uiDir "dist\index.html") -ErrorAction SilentlyContinue
+$needsBuild = $null -eq $dist
+if ($dist) {
+    $sourceFiles = @(Get-ChildItem -LiteralPath $uiDir -File)
+    $sourceFiles += Get-ChildItem -LiteralPath (Join-Path $uiDir "src"), $sharedDir -File -Recurse
+    $newerFile = $sourceFiles | Where-Object LastWriteTimeUtc -gt $dist.LastWriteTimeUtc |
+        Select-Object -First 1
+    $needsBuild = $null -ne $newerFile
+}
+if ($needsBuild) {
     $rustupCommand = Get-Command rustup -ErrorAction SilentlyContinue
     if ($rustupCommand) {
         $targets = & rustup target list --installed
@@ -51,9 +61,10 @@ or download a release from https://github.com/trunk-rs/trunk/releases
     }
 
     Write-Host "Building the dashboard frontend (trunk build --release)"
-    Push-Location (Join-Path $RepoRoot "crates\kb-dashboard-ui")
+    Push-Location $uiDir
     try {
         & $trunkPath build --release
+        if ($LASTEXITCODE -ne 0) { throw "trunk build failed ($LASTEXITCODE)." }
     } finally {
         Pop-Location
     }

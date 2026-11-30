@@ -1,13 +1,15 @@
 [server]
-host = "0.0.0.0"
+host = "127.0.0.1"
 port = 8080
-api_key = ""                  # 非空则要求 Authorization: Bearer <key>
 max_body_mb = 32
 request_timeout_secs = 300
 
 [admin]
-access_key = ""                # 为空时关闭管理 API
 settings_path = "./data/settings/runtime.json" # 保存 /admin/ 的覆盖项；保护该文件的读取权限
+
+[auth]
+database_path = "./data/settings/identity.sqlite3"
+bootstrap_username = "admin"  # 首次启动从 KB_AUTH__BOOTSTRAP_PASSWORD 读取密码
 
 [qdrant]
 url = "http://localhost:6334" # gRPC 端口（REST 6333 不用于 CRUD）

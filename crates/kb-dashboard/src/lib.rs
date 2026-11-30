@@ -12,7 +12,7 @@ pub mod state;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, MatchedPath, Request};
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::{Html, IntoResponse, Response};
@@ -21,11 +21,24 @@ use axum::{Json, Router};
 use serde_json::json;
 use tower_http::services::ServeDir;
 use tower_http::timeout::TimeoutLayer;
-use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
+use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use tracing::Level;
+
+use kb_core::namespace::CollectionScope;
+use uuid::Uuid;
 
 pub use error::ApiError;
 pub use state::{AppState, JobStore};
+
+/// Authorization context supplied by the host after authenticating a request.
+///
+/// Every workbench API handler requires this extension. The dashboard never
+/// substitutes a default scope for a missing extension.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccessContext {
+    pub scope: CollectionScope,
+    pub actor_id: Uuid,
+}
 
 /// Default port of the dashboard (kept separate from kb-server's 8080).
 pub const DEFAULT_PORT: u16 = 8090;
@@ -37,6 +50,9 @@ pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Builds the same-origin `/api` router for the workbench.
+///
+/// The host must layer authentication and an [`AccessContext`] extension on
+/// this router before serving it.
 pub fn build_api(state: AppState) -> Router {
     Router::new()
         .route("/health", get(handlers::health))
@@ -67,19 +83,28 @@ pub fn build_api(state: AppState) -> Router {
         .layer(middleware::map_response(rewrite_status_envelopes))
         .layer(
             TraceLayer::new_for_http()
-                .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
+                .make_span_with(|request: &Request| {
+                    let route = request
+                        .extensions()
+                        .get::<MatchedPath>()
+                        .map(MatchedPath::as_str);
+                    tracing::info_span!("workbench_request", method = %request.method(), route)
+                })
                 .on_response(DefaultOnResponse::new().level(Level::INFO)),
         )
 }
 
 /// Builds the complete application: `/api` plus the built Yew frontend.
 ///
+/// `api` is the already protected router returned by [`build_api`]. Keeping
+/// authentication in the host lets it apply middleware before the router is
+/// nested under `/api`.
+///
 /// When `ui_dir` does not contain `index.html`, the server still exposes the
 /// API and serves a small page explaining how to build the frontend.
-pub fn build_app(state: AppState, ui_dir: impl AsRef<Path>) -> Router {
+pub fn build_app(api: Router, ui_dir: impl AsRef<Path>) -> Router {
     let ui_dir = ui_dir.as_ref();
     let index = ui_dir.join("index.html");
-    let api = build_api(state);
     if index.exists() {
         let static_files = ServeDir::new(ui_dir);
         Router::new()

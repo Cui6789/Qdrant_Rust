@@ -5,7 +5,7 @@
 //! middleware also rewrites the empty 408/413 responses produced by
 //! `tower-http` and `DefaultBodyLimit` into the same envelope.
 
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kb_core::error::KbError;
@@ -30,6 +30,7 @@ impl ApiError {
                 (StatusCode::UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_FORMAT")
             }
             KbError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED"),
+            KbError::Forbidden(_) => (StatusCode::FORBIDDEN, "FORBIDDEN"),
             KbError::CollectionNotFound(_) => (StatusCode::NOT_FOUND, "COLLECTION_NOT_FOUND"),
             KbError::CollectionExists(_) => (StatusCode::CONFLICT, "COLLECTION_EXISTS"),
             KbError::DimensionMismatch(_) => (StatusCode::CONFLICT, "EMBEDDING_DIM_MISMATCH"),
@@ -68,9 +69,16 @@ pub async fn rewrite_status_envelopes(response: Response) -> Response {
         StatusCode::PAYLOAD_TOO_LARGE => ("PAYLOAD_TOO_LARGE", "request body is too large"),
         _ => return response,
     };
-    (
+    let cache_control = response.headers().get(header::CACHE_CONTROL).cloned();
+    let mut replacement = (
         response.status(),
         Json(json!({"error": {"code": code, "message": message}})),
     )
-        .into_response()
+        .into_response();
+    if let Some(value) = cache_control {
+        replacement
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, value);
+    }
+    replacement
 }

@@ -19,7 +19,8 @@ use kb_core::embedding::EmbeddingProvider;
 use kb_core::models::EmbeddingInfo;
 use kb_core::service::KnowledgeBaseService;
 use kb_core::store::QdrantStore;
-use kb_server::api::{build_managed_router, build_router, with_common_layers};
+use kb_server::api::{build_managed_router, build_router, build_workbench_api, with_common_layers};
+use kb_server::identity::IdentityStore;
 use kb_server::management::Management;
 use kb_server::state::AppState;
 use serde_json::{json, Value};
@@ -27,19 +28,55 @@ use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// Bearer token used by the authenticated test states.
-const API_KEY: &str = "secret";
+/// Bootstrap administrator used by every authenticated test router.
+const ADMIN_USERNAME: &str = "admin";
+const ADMIN_PASSWORD: &str = "test-admin-password-2026";
+/// A credential from the retired shared-key authentication scheme.
+const LEGACY_SHARED_KEY: &str = "secret";
 /// Qdrant address that is guaranteed to refuse connections.
 const UNREACHABLE_QDRANT: &str = "http://127.0.0.1:1";
+
+struct TestIdentity {
+    store: Arc<IdentityStore>,
+    token: String,
+    // Keep the database directory alive for the router's lifetime.
+    _dir: tempfile::TempDir,
+}
+
+impl TestIdentity {
+    fn token(&self) -> Option<&str> {
+        Some(self.token.as_str())
+    }
+}
+
+/// Each router gets an isolated identity database with a logged-in administrator.
+async fn identity_fixture() -> TestIdentity {
+    let dir = tempfile::tempdir().expect("identity tempdir");
+    let path = dir.path().join("identity.sqlite3");
+    let store = Arc::new(
+        IdentityStore::open(&path, ADMIN_USERNAME, ADMIN_PASSWORD)
+            .await
+            .expect("identity store opens"),
+    );
+    let session = store
+        .login(ADMIN_USERNAME, ADMIN_PASSWORD)
+        .await
+        .expect("administrator login succeeds");
+    TestIdentity {
+        store,
+        token: session.token,
+        _dir: dir,
+    }
+}
 
 #[tokio::test]
 async fn management_upload_and_rerank_share_live_configuration() {
     let Some(url) = qdrant_url() else { return };
+    let auth = identity_fixture().await;
     let upstream = MockServer::start().await;
     let embedding_original = "start-embedding-test-key";
     let embedding_rotated = "rotated-embedding-test-key";
     let rerank_key = "rerank-test-key";
-    let admin_key = "management-test-key";
     let markdown = "# 差旅费用\n\n经批准的交通和住宿费用可在报销系统中提交。";
     let uri = upstream.uri();
     let settings_dir = tempfile::tempdir().unwrap();
@@ -129,7 +166,6 @@ async fn management_upload_and_rerank_share_live_configuration() {
     config.embedding.api.model = "test-model".to_string();
     config.embedding.api.dimensions = 0;
     config.embedding.api.max_retries = 0;
-    config.admin.access_key = admin_key.to_string();
     config.admin.settings_path = settings_dir.path().join("runtime.json");
     config.parsing.mineru.local_url = format!("{uri}/file_parse");
     let store = Arc::new(QdrantStore::new(&config.qdrant).unwrap());
@@ -139,8 +175,9 @@ async fn management_upload_and_rerank_share_live_configuration() {
             .unwrap(),
     );
     let app = build_managed_router(
-        app_state(manager.service(), Some(API_KEY), api_embedding_info(), 60),
+        app_state(manager.service(), api_embedding_info(), 60),
         manager,
+        auth.store.clone(),
     );
 
     let (status, _) = send(
@@ -152,7 +189,7 @@ async fn management_upload_and_rerank_share_live_configuration() {
     let settings = "/admin/api/settings";
     let (status, _) = send_json(
         &app,
-        json_request(Method::GET, settings, Some(API_KEY), &json!(null)),
+        json_request(Method::GET, settings, Some(LEGACY_SHARED_KEY), &json!(null)),
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -161,7 +198,7 @@ async fn management_upload_and_rerank_share_live_configuration() {
         json_request(
             Method::PATCH,
             settings,
-            Some(admin_key),
+            auth.token(),
             &json!({
                 "embedding_api_key": embedding_rotated,
                 "rerank_provider": "api",
@@ -185,7 +222,7 @@ async fn management_upload_and_rerank_share_live_configuration() {
         json_request(
             Method::PATCH,
             settings,
-            Some(admin_key),
+            auth.token(),
             &json!({
                 "parsing_provider": "mineru_cloud"
             }),
@@ -202,7 +239,7 @@ async fn management_upload_and_rerank_share_live_configuration() {
         json_request(
             Method::POST,
             "/admin/api/collections",
-            Some(admin_key),
+            auth.token(),
             &json!({ "name": name }),
         ),
     )
@@ -216,7 +253,7 @@ async fn management_upload_and_rerank_share_live_configuration() {
         json_request(
             Method::POST,
             &documents,
-            Some(admin_key),
+            auth.token(),
             &json!({
                 "doc_id": "native",
                 "text": "请先在考勤系统登记休假。"
@@ -236,7 +273,7 @@ async fn management_upload_and_rerank_share_live_configuration() {
         request(
             Method::POST,
             &format!("{documents}/upload"),
-            Some(admin_key),
+            auth.token(),
             Some("multipart/form-data; boundary=fixture"),
             Body::from(payload),
         ),
@@ -250,7 +287,7 @@ async fn management_upload_and_rerank_share_live_configuration() {
         request(
             Method::GET,
             &format!("{documents}?limit=1"),
-            Some(admin_key),
+            auth.token(),
             None,
             Body::empty(),
         ),
@@ -264,7 +301,7 @@ async fn management_upload_and_rerank_share_live_configuration() {
         request(
             Method::GET,
             &format!("{documents}?limit=1&cursor={cursor}"),
-            Some(admin_key),
+            auth.token(),
             None,
             Body::empty(),
         ),
@@ -278,7 +315,7 @@ async fn management_upload_and_rerank_share_live_configuration() {
         request(
             Method::GET,
             &format!("{documents}/chunks?doc_id=expenses&limit=1"),
-            Some(admin_key),
+            auth.token(),
             None,
             Body::empty(),
         ),
@@ -295,7 +332,7 @@ async fn management_upload_and_rerank_share_live_configuration() {
         json_request(
             Method::POST,
             &format!("/v1/collections/{name}/search"),
-            Some(API_KEY),
+            auth.token(),
             &json!({"query": "如何报销差旅费", "top_k": 1}),
         ),
     )
@@ -310,7 +347,7 @@ async fn management_upload_and_rerank_share_live_configuration() {
         request(
             Method::DELETE,
             &format!("{documents}?doc_id=expenses"),
-            Some(admin_key),
+            auth.token(),
             None,
             Body::empty(),
         ),
@@ -323,7 +360,7 @@ async fn management_upload_and_rerank_share_live_configuration() {
         request(
             Method::DELETE,
             &collection,
-            Some(admin_key),
+            auth.token(),
             None,
             Body::empty(),
         ),
@@ -334,6 +371,7 @@ async fn management_upload_and_rerank_share_live_configuration() {
 
 #[tokio::test]
 async fn settings_probes_exercise_the_saved_services_without_qdrant() {
+    let auth = identity_fixture().await;
     let settings_dir = tempfile::tempdir().unwrap();
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
@@ -377,34 +415,39 @@ async fn settings_probes_exercise_the_saved_services_without_qdrant() {
         ..AppConfig::default()
     };
     config.embedding.provider = ProviderKind::Mock;
-    config.admin.access_key = "probe-test-admin".into();
     config.admin.settings_path = settings_dir.path().join("runtime.json");
     let store = Arc::new(QdrantStore::new(&config.qdrant).unwrap());
-    let admin_token = Some(config.admin.access_key.as_str());
     let manager = Arc::new(Management::new(config.clone(), store).await.unwrap());
     let app = build_managed_router(
-        app_state(manager.service(), Some(API_KEY), local_embedding_info(), 60),
+        app_state(manager.service(), local_embedding_info(), 60),
         manager,
+        auth.store.clone(),
     );
     let rerank = "/admin/api/settings/rerank/probe";
     let parsing = "/admin/api/settings/parsing/probe";
     for route in [rerank, parsing] {
         let (status, _) = send(
             &app,
-            request(Method::POST, route, Some(API_KEY), None, Body::empty()),
+            request(
+                Method::POST,
+                route,
+                Some(LEGACY_SHARED_KEY),
+                None,
+                Body::empty(),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
     let (status, _) = send(
         &app,
-        request(Method::POST, rerank, admin_token, None, Body::empty()),
+        request(Method::POST, rerank, auth.token(), None, Body::empty()),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, native) = send_json(
         &app,
-        request(Method::POST, parsing, admin_token, None, Body::empty()),
+        request(Method::POST, parsing, auth.token(), None, Body::empty()),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{native}");
@@ -417,7 +460,7 @@ async fn settings_probes_exercise_the_saved_services_without_qdrant() {
         json_request(
             Method::PATCH,
             "/admin/api/settings",
-            admin_token,
+            auth.token(),
             &json!({
                 "rerank_provider": "api",
                 "rerank_api_model": "probe-reranker",
@@ -433,7 +476,7 @@ async fn settings_probes_exercise_the_saved_services_without_qdrant() {
     let before = std::fs::read(&config.admin.settings_path).unwrap();
     let (status, ranked) = send_json(
         &app,
-        request(Method::POST, rerank, admin_token, None, Body::empty()),
+        request(Method::POST, rerank, auth.token(), None, Body::empty()),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{ranked}");
@@ -443,7 +486,7 @@ async fn settings_probes_exercise_the_saved_services_without_qdrant() {
 
     let (status, parsed) = send_json(
         &app,
-        request(Method::POST, parsing, admin_token, None, Body::empty()),
+        request(Method::POST, parsing, auth.token(), None, Body::empty()),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{parsed}");
@@ -456,6 +499,7 @@ async fn settings_probes_exercise_the_saved_services_without_qdrant() {
 #[cfg(feature = "local-embedding")]
 #[tokio::test]
 async fn custom_local_dimensions_validate_persist_and_reset() {
+    let auth = identity_fixture().await;
     let dir = tempfile::tempdir().unwrap();
     let mut config = AppConfig {
         qdrant: qdrant_config(UNREACHABLE_QDRANT, 2),
@@ -463,7 +507,6 @@ async fn custom_local_dimensions_validate_persist_and_reset() {
     };
     // Validate native dimensions using model metadata, without downloading weights.
     config.embedding.local.warmup = false;
-    config.admin.access_key = "local-dimension-admin".into();
     config.admin.settings_path = dir.path().join("runtime.json");
     let store = Arc::new(QdrantStore::new(&config.qdrant).unwrap());
     let manager = Arc::new(
@@ -472,10 +515,11 @@ async fn custom_local_dimensions_validate_persist_and_reset() {
             .unwrap(),
     );
     let app = build_managed_router(
-        app_state(manager.service(), Some(API_KEY), local_embedding_info(), 60),
+        app_state(manager.service(), local_embedding_info(), 60),
         manager.clone(),
+        auth.store.clone(),
     );
-    let token = Some(config.admin.access_key.as_str());
+    let token = auth.token();
     let settings = "/admin/api/settings";
     let (status, saved) = send_json(
         &app,
@@ -527,6 +571,7 @@ async fn custom_local_dimensions_validate_persist_and_reset() {
 #[tokio::test]
 async fn workbench_tracks_model_switches_and_reembeds_unchanged_content() {
     let Some(url) = qdrant_url() else { return };
+    let auth = identity_fixture().await;
     let dir = tempfile::tempdir().unwrap();
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
@@ -545,9 +590,7 @@ async fn workbench_tracks_model_switches_and_reembeds_unchanged_content() {
     config.embedding.provider = ProviderKind::Mock;
     config.embedding.mock_dimensions = 2;
     config.embedding.api.max_retries = 0;
-    config.admin.access_key = "workbench-test-admin".into();
     config.admin.settings_path = dir.path().join("runtime.json");
-    let admin_token = Some(config.admin.access_key.as_str());
     let store = Arc::new(QdrantStore::new(&config.qdrant).unwrap());
     let manager = Arc::new(
         Management::new(config.clone(), store.clone())
@@ -555,12 +598,15 @@ async fn workbench_tracks_model_switches_and_reembeds_unchanged_content() {
             .unwrap(),
     );
     let api = build_managed_router(
-        app_state(manager.service(), Some(API_KEY), local_embedding_info(), 60),
+        app_state(manager.service(), local_embedding_info(), 60),
         manager.clone(),
+        auth.store.clone(),
     );
-    let workbench = kb_dashboard::build_app(
-        kb_dashboard::AppState::new(store.clone(), url, move || manager.snapshot()),
-        dir.path(),
+    let workbench_state =
+        kb_dashboard::AppState::new(store.clone(), url, move || manager.snapshot());
+    let workbench = Router::new().nest(
+        "/api",
+        build_workbench_api(workbench_state, auth.store.clone()),
     );
     let settings = "/admin/api/settings";
     for (verb, route) in [
@@ -570,7 +616,11 @@ async fn workbench_tracks_model_switches_and_reembeds_unchanged_content() {
         (Method::POST, "/api/embedding/mock"),
         (Method::PATCH, settings),
     ] {
-        let (status, _) = send(&workbench, json_request(verb, route, None, &json!({}))).await;
+        let (status, _) = send(
+            &workbench,
+            json_request(verb, route, Some(&auth.token), &json!({})),
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{route}");
     }
     let (status, _) = send(
@@ -579,6 +629,12 @@ async fn workbench_tracks_model_switches_and_reembeds_unchanged_content() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = send_json(
+        &workbench,
+        request(Method::GET, "/api/overview", None, None, Body::empty()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
 
     let name = unique_name("workbench_switch");
     let input = json!({
@@ -586,7 +642,7 @@ async fn workbench_tracks_model_switches_and_reembeds_unchanged_content() {
         "doc_id": "policy",
         "text": "Company travel expenses require a receipt for reimbursement."
     });
-    let initial = run_workbench_pipeline(&workbench, &input).await;
+    let initial = run_workbench_pipeline(&workbench, auth.token(), &input).await;
     let initial_model = initial["embedding_model"].as_str().unwrap();
     assert_eq!(initial_model, "deterministic-mock");
     assert_eq!(initial["dimension"], 2);
@@ -601,7 +657,7 @@ async fn workbench_tracks_model_switches_and_reembeds_unchanged_content() {
     });
     let (status, _) = send_json(
         &api,
-        json_request(Method::PATCH, settings, admin_token, &patch),
+        json_request(Method::PATCH, settings, auth.token(), &patch),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
@@ -610,16 +666,16 @@ async fn workbench_tracks_model_switches_and_reembeds_unchanged_content() {
     patch["embedding_api_base_url"] = json!(format!("{}/v1", upstream.uri()));
     let (status, changed) = send_json(
         &api,
-        json_request(Method::PATCH, settings, admin_token, &patch),
+        json_request(Method::PATCH, settings, auth.token(), &patch),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{changed}");
     assert_eq!(changed["embedding_model"], "test-api-v2");
 
-    for (app, endpoint) in [(&api, "/health"), (&workbench, "/api/overview")] {
+    for (app, endpoint) in [(&api, "/v1/health"), (&workbench, "/api/overview")] {
         let (status, body) = send_json(
             app,
-            request(Method::GET, endpoint, None, None, Body::empty()),
+            request(Method::GET, endpoint, auth.token(), None, Body::empty()),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -627,7 +683,7 @@ async fn workbench_tracks_model_switches_and_reembeds_unchanged_content() {
         assert_eq!(body["embedding"]["dimension"], 2);
     }
 
-    let rewritten = run_workbench_pipeline(&workbench, &input).await;
+    let rewritten = run_workbench_pipeline(&workbench, auth.token(), &input).await;
     assert_eq!(rewritten["embedding_model"], "test-api-v2");
     assert_eq!(rewritten["skipped"], false);
     let (status, details) = send_json(
@@ -635,7 +691,7 @@ async fn workbench_tracks_model_switches_and_reembeds_unchanged_content() {
         request(
             Method::GET,
             &format!("/api/collections/{name}/document?doc_id=policy"),
-            None,
+            auth.token(),
             None,
             Body::empty(),
         ),
@@ -648,7 +704,7 @@ async fn workbench_tracks_model_switches_and_reembeds_unchanged_content() {
         json_request(
             Method::POST,
             &format!("/api/collections/{name}/search"),
-            None,
+            auth.token(),
             &json!({"query": "receipts for travel"}),
         ),
     )
@@ -664,7 +720,7 @@ async fn workbench_tracks_model_switches_and_reembeds_unchanged_content() {
         request(
             Method::POST,
             &probe_endpoint,
-            admin_token,
+            auth.token(),
             None,
             Body::empty(),
         ),
@@ -682,7 +738,7 @@ async fn workbench_tracks_model_switches_and_reembeds_unchanged_content() {
         request(
             Method::DELETE,
             embed_endpoint,
-            admin_token,
+            auth.token(),
             None,
             Body::empty(),
         ),
@@ -696,10 +752,10 @@ async fn workbench_tracks_model_switches_and_reembeds_unchanged_content() {
     restarted.service().delete_collection(&name).await.unwrap();
 }
 
-async fn run_workbench_pipeline(workbench: &Router, input: &Value) -> Value {
+async fn run_workbench_pipeline(workbench: &Router, token: Option<&str>, input: &Value) -> Value {
     let (status, job) = send_json(
         workbench,
-        json_request(Method::POST, "/api/pipeline/run", None, input),
+        json_request(Method::POST, "/api/pipeline/run", token, input),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{job}");
@@ -708,7 +764,7 @@ async fn run_workbench_pipeline(workbench: &Router, input: &Value) -> Value {
         loop {
             let (status, job) = send_json(
                 workbench,
-                request(Method::GET, &endpoint, None, None, Body::empty()),
+                request(Method::GET, &endpoint, token, None, Body::empty()),
             )
             .await;
             assert_eq!(status, StatusCode::OK, "{job}");
@@ -793,13 +849,11 @@ fn api_embedding_info() -> EmbeddingInfo {
 
 fn app_state(
     service: Arc<KnowledgeBaseService>,
-    api_key: Option<&str>,
     embedding: EmbeddingInfo,
     request_timeout_secs: u64,
 ) -> AppState {
     AppState {
         service,
-        api_key: api_key.map(str::to_string),
         max_body_bytes: 8 * 1024 * 1024,
         request_timeout: Duration::from_secs(request_timeout_secs),
         embedding,
@@ -807,14 +861,14 @@ fn app_state(
 }
 
 /// Router whose data path cannot reach Qdrant; used for validation tests.
-fn offline_app() -> Router {
+async fn offline_app() -> (Router, TestIdentity) {
+    let auth = identity_fixture().await;
     let service = service_for(UNREACHABLE_QDRANT, 1, deterministic_embedder());
-    build_router(app_state(
-        service,
-        Some(API_KEY),
-        local_embedding_info(),
-        10,
-    ))
+    let app = build_router(
+        app_state(service, local_embedding_info(), 10),
+        auth.store.clone(),
+    );
+    (app, auth)
 }
 
 fn request(
@@ -868,9 +922,9 @@ async fn send_json(app: &Router, request: Request<Body>) -> (StatusCode, Value) 
 
 #[tokio::test]
 async fn auth_rejects_missing_or_wrong_token() {
-    let app = offline_app();
+    let (app, _auth) = offline_app().await;
 
-    for token in [None, Some("wrong")] {
+    for token in [None, Some("wrong"), Some(LEGACY_SHARED_KEY)] {
         let (status, body) = send_json(
             &app,
             json_request(
@@ -889,14 +943,14 @@ async fn auth_rejects_missing_or_wrong_token() {
 
 #[tokio::test]
 async fn auth_accepts_valid_token_and_validation_runs() {
-    let app = offline_app();
+    let (app, auth) = offline_app().await;
 
     let (status, body) = send_json(
         &app,
         json_request(
             Method::POST,
             "/v1/collections",
-            Some(API_KEY),
+            auth.token(),
             &json!({"name": "bad name!"}),
         ),
     )
@@ -907,14 +961,14 @@ async fn auth_accepts_valid_token_and_validation_runs() {
 
 #[tokio::test]
 async fn malformed_json_returns_validation_envelope() {
-    let app = offline_app();
+    let (app, auth) = offline_app().await;
 
     let (status, body) = send_json(
         &app,
         request(
             Method::POST,
             "/v1/collections",
-            Some(API_KEY),
+            auth.token(),
             Some("application/json"),
             Body::from("{"),
         ),
@@ -925,18 +979,35 @@ async fn malformed_json_returns_validation_envelope() {
 }
 
 #[tokio::test]
-async fn health_is_unauthenticated_and_reports_degraded() {
+async fn health_readiness_is_public_and_details_require_auth() {
+    let auth = identity_fixture().await;
     let service = service_for(UNREACHABLE_QDRANT, 1, deterministic_embedder());
-    let app = build_router(app_state(
-        service,
-        Some(API_KEY),
-        local_embedding_info(),
-        10,
-    ));
+    let app = build_router(
+        app_state(service, local_embedding_info(), 10),
+        auth.store.clone(),
+    );
+
+    let (status, ready) = send_json(
+        &app,
+        request(Method::GET, "/health", None, None, Body::empty()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ready["status"], "degraded");
+    assert_eq!(ready["qdrant"], "unavailable");
+    assert!(ready.get("embedding").is_none());
 
     let (status, body) = send_json(
         &app,
-        request(Method::GET, "/health", None, None, Body::empty()),
+        request(Method::GET, "/v1/health", None, None, Body::empty()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "UNAUTHORIZED");
+
+    let (status, body) = send_json(
+        &app,
+        request(Method::GET, "/v1/health", auth.token(), None, Body::empty()),
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -990,10 +1061,11 @@ async fn body_limit_returns_413_envelope() {
 
 #[tokio::test]
 async fn v1_body_limit_returns_413_envelope() {
+    let auth = identity_fixture().await;
     let service = service_for(UNREACHABLE_QDRANT, 1, deterministic_embedder());
-    let mut state = app_state(service, None, local_embedding_info(), 10);
+    let mut state = app_state(service, local_embedding_info(), 10);
     state.max_body_bytes = 64;
-    let app = build_router(state);
+    let app = build_router(state, auth.store.clone());
 
     let oversized = json!({
         "name": "docs",
@@ -1001,7 +1073,7 @@ async fn v1_body_limit_returns_413_envelope() {
     });
     let (status, body) = send_json(
         &app,
-        json_request(Method::POST, "/v1/collections", None, &oversized),
+        json_request(Method::POST, "/v1/collections", auth.token(), &oversized),
     )
     .await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
@@ -1010,14 +1082,14 @@ async fn v1_body_limit_returns_413_envelope() {
 
 #[tokio::test]
 async fn unknown_format_returns_415() {
-    let app = offline_app();
+    let (app, auth) = offline_app().await;
 
     let (status, body) = send_json(
         &app,
         json_request(
             Method::POST,
             "/v1/collections/docs/documents",
-            Some(API_KEY),
+            auth.token(),
             &json!({"text": "hi", "format": "pdf"}),
         ),
     )
@@ -1029,13 +1101,12 @@ async fn unknown_format_returns_415() {
 #[tokio::test]
 async fn full_lifecycle_over_http() {
     let Some(url) = qdrant_url() else { return };
+    let auth = identity_fixture().await;
     let service = service_for(&url, 45, deterministic_embedder());
-    let app = build_router(app_state(
-        service,
-        Some(API_KEY),
-        local_embedding_info(),
-        60,
-    ));
+    let app = build_router(
+        app_state(service, local_embedding_info(), 60),
+        auth.store.clone(),
+    );
     let name = unique_name("life");
     let collection_uri = format!("/v1/collections/{name}");
     let documents_uri = format!("/v1/collections/{name}/documents");
@@ -1048,7 +1119,7 @@ async fn full_lifecycle_over_http() {
         json_request(
             Method::POST,
             "/v1/collections",
-            Some(API_KEY),
+            auth.token(),
             &json!({"name": name}),
         ),
     )
@@ -1071,7 +1142,7 @@ async fn full_lifecycle_over_http() {
     });
     let (status, body) = send_json(
         &app,
-        json_request(Method::POST, &documents_uri, Some(API_KEY), &document),
+        json_request(Method::POST, &documents_uri, auth.token(), &document),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1085,7 +1156,7 @@ async fn full_lifecycle_over_http() {
         json_request(
             Method::POST,
             &search_uri,
-            Some(API_KEY),
+            auth.token(),
             &json!({"query": "annual leave", "top_k": 5}),
         ),
     )
@@ -1101,7 +1172,7 @@ async fn full_lifecycle_over_http() {
     // Re-ingesting the same document is skipped.
     let (status, body) = send_json(
         &app,
-        json_request(Method::POST, &documents_uri, Some(API_KEY), &document),
+        json_request(Method::POST, &documents_uri, auth.token(), &document),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1122,7 +1193,7 @@ async fn full_lifecycle_over_http() {
         request(
             Method::POST,
             &upload_uri,
-            Some(API_KEY),
+            auth.token(),
             Some(&format!("multipart/form-data; boundary={boundary}")),
             Body::from(multipart_body),
         ),
@@ -1138,7 +1209,7 @@ async fn full_lifecycle_over_http() {
         request(
             Method::DELETE,
             &format!("{documents_uri}?doc_id=uploaded-doc"),
-            Some(API_KEY),
+            auth.token(),
             None,
             Body::empty(),
         ),
@@ -1154,7 +1225,7 @@ async fn full_lifecycle_over_http() {
         request(
             Method::GET,
             "/v1/collections",
-            Some(API_KEY),
+            auth.token(),
             None,
             Body::empty(),
         ),
@@ -1178,7 +1249,7 @@ async fn full_lifecycle_over_http() {
         request(
             Method::GET,
             &collection_uri,
-            Some(API_KEY),
+            auth.token(),
             None,
             Body::empty(),
         ),
@@ -1193,7 +1264,7 @@ async fn full_lifecycle_over_http() {
         request(
             Method::DELETE,
             &collection_uri,
-            Some(API_KEY),
+            auth.token(),
             None,
             Body::empty(),
         ),
@@ -1206,13 +1277,12 @@ async fn full_lifecycle_over_http() {
 #[tokio::test]
 async fn unicode_doc_id_delete_over_http() {
     let Some(url) = qdrant_url() else { return };
+    let auth = identity_fixture().await;
     let service = service_for(&url, 45, deterministic_embedder());
-    let app = build_router(app_state(
-        service,
-        Some(API_KEY),
-        local_embedding_info(),
-        60,
-    ));
+    let app = build_router(
+        app_state(service, local_embedding_info(), 60),
+        auth.store.clone(),
+    );
     let name = unique_name("unicode");
     let collection_uri = format!("/v1/collections/{name}");
     let documents_uri = format!("/v1/collections/{name}/documents");
@@ -1222,7 +1292,7 @@ async fn unicode_doc_id_delete_over_http() {
         json_request(
             Method::POST,
             "/v1/collections",
-            Some(API_KEY),
+            auth.token(),
             &json!({"name": name}),
         ),
     )
@@ -1235,7 +1305,7 @@ async fn unicode_doc_id_delete_over_http() {
         json_request(
             Method::POST,
             &documents_uri,
-            Some(API_KEY),
+            auth.token(),
             &json!({"doc_id": doc_id, "text": "unicode doc id body"}),
         ),
     )
@@ -1250,7 +1320,7 @@ async fn unicode_doc_id_delete_over_http() {
         request(
             Method::DELETE,
             &format!("{documents_uri}?doc_id={encoded}"),
-            Some(API_KEY),
+            auth.token(),
             None,
             Body::empty(),
         ),
@@ -1265,7 +1335,7 @@ async fn unicode_doc_id_delete_over_http() {
         request(
             Method::DELETE,
             &collection_uri,
-            Some(API_KEY),
+            auth.token(),
             None,
             Body::empty(),
         ),
@@ -1277,6 +1347,7 @@ async fn unicode_doc_id_delete_over_http() {
 #[tokio::test]
 async fn api_provider_end_to_end() {
     let Some(url) = qdrant_url() else { return };
+    let auth = identity_fixture().await;
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/embeddings"))
@@ -1315,7 +1386,10 @@ async fn api_provider_end_to_end() {
     assert_eq!(embedder.dimension(), 8);
 
     let service = service_for(&url, 45, embedder);
-    let app = build_router(app_state(service, Some(API_KEY), api_embedding_info(), 60));
+    let app = build_router(
+        app_state(service, api_embedding_info(), 60),
+        auth.store.clone(),
+    );
     let name = unique_name("api");
     let collection_uri = format!("/v1/collections/{name}");
     let documents_uri = format!("/v1/collections/{name}/documents");
@@ -1326,7 +1400,7 @@ async fn api_provider_end_to_end() {
         json_request(
             Method::POST,
             "/v1/collections",
-            Some(API_KEY),
+            auth.token(),
             &json!({"name": name}),
         ),
     )
@@ -1339,7 +1413,7 @@ async fn api_provider_end_to_end() {
         json_request(
             Method::POST,
             &documents_uri,
-            Some(API_KEY),
+            auth.token(),
             &json!({
                 "doc_id": "api-doc",
                 "text": "Network embedding end to end text."
@@ -1355,7 +1429,7 @@ async fn api_provider_end_to_end() {
         json_request(
             Method::POST,
             &search_uri,
-            Some(API_KEY),
+            auth.token(),
             &json!({"query": "embedding", "top_k": 3}),
         ),
     )
@@ -1371,7 +1445,7 @@ async fn api_provider_end_to_end() {
         request(
             Method::DELETE,
             &collection_uri,
-            Some(API_KEY),
+            auth.token(),
             None,
             Body::empty(),
         ),

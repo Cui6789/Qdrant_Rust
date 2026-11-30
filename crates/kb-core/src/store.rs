@@ -26,6 +26,7 @@ pub use qdrant_client::Payload;
 use crate::config::QdrantConfig;
 use crate::error::{KbError, Result};
 use crate::models::CollectionInfo;
+use crate::namespace::{display_name, CollectionScope};
 
 /// Readiness polling interval used by [`QdrantStore::wait_ready`].
 const READY_POLL: Duration = Duration::from_millis(500);
@@ -125,14 +126,44 @@ impl QdrantStore {
 
     /// Lists collections with their real point counts and vector sizes.
     pub async fn list_collections(&self) -> Result<Vec<CollectionInfo>> {
+        let mut collections = Vec::new();
+        for name in self.list_collection_names().await? {
+            collections.push(self.collection_info(&name).await?);
+        }
+        Ok(collections)
+    }
+
+    pub(crate) async fn list_collection_names(&self) -> Result<Vec<String>> {
         let response = self
             .client
             .list_collections()
             .await
             .map_err(|error| map_error(None, error))?;
-        let mut collections = Vec::with_capacity(response.collections.len());
-        for description in response.collections {
-            collections.push(self.collection_info(&description.name).await?);
+        Ok(response
+            .collections
+            .into_iter()
+            .map(|item| item.name)
+            .collect())
+    }
+
+    /// Reads metadata only after filtering to the caller's scope.
+    pub async fn list_scoped_collections(
+        &self,
+        scope: &CollectionScope,
+    ) -> Result<Vec<CollectionInfo>> {
+        let mut collections = Vec::new();
+        for physical in self.list_collection_names().await? {
+            let Some(name) = scope.logical_name(&physical) else {
+                continue;
+            };
+            match self.collection_info(&physical).await {
+                Ok(mut info) => {
+                    info.name = name.to_string();
+                    collections.push(info);
+                }
+                Err(KbError::CollectionNotFound(_)) => {} // Deleted since the names were listed.
+                Err(error) => return Err(error),
+            }
         }
         Ok(collections)
     }
@@ -146,7 +177,7 @@ impl QdrantStore {
             .map_err(|error| map_error(Some(name), error))?;
         let info = response
             .result
-            .ok_or_else(|| KbError::CollectionNotFound(name.to_string()))?;
+            .ok_or_else(|| KbError::CollectionNotFound(display_name(name).to_string()))?;
         let vector_size = info
             .config
             .as_ref()
@@ -394,13 +425,20 @@ fn point_id_string(value: Option<PointIdOptions>) -> Option<String> {
 fn map_error(collection: Option<&str>, error: QdrantError) -> KbError {
     let message = error.to_string();
     let lowered = message.to_ascii_lowercase();
+    let name = collection.map(display_name).unwrap_or("unknown");
     if lowered.contains("doesn't exist") || lowered.contains("not found") {
-        KbError::CollectionNotFound(collection.unwrap_or("unknown").to_string())
+        KbError::CollectionNotFound(name.to_string())
     } else if lowered.contains("already exists") {
-        KbError::CollectionExists(collection.unwrap_or("unknown").to_string())
-    } else if lowered.contains("dimension") {
-        KbError::DimensionMismatch(message)
+        KbError::CollectionExists(name.to_string())
     } else {
-        KbError::Qdrant(message)
+        let message = match collection {
+            Some(physical) if physical != name => message.replace(physical, name),
+            _ => message,
+        };
+        if lowered.contains("dimension") {
+            KbError::DimensionMismatch(message)
+        } else {
+            KbError::Qdrant(message)
+        }
     }
 }

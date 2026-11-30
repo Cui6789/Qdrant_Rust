@@ -13,6 +13,8 @@ pub enum KbError {
     UnsupportedFormat(String),
     #[error("unauthorized: {0}")]
     Unauthorized(String),
+    #[error("forbidden: {0}")]
+    Forbidden(String),
     #[error("collection not found: {0}")]
     CollectionNotFound(String),
     #[error("collection already exists: {0}")]

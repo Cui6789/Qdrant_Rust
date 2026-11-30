@@ -19,6 +19,7 @@ const DEFAULT_CONFIG_PATH: &str = "config/config.toml";
 pub struct AppConfig {
     pub server: ServerConfig,
     pub admin: AdminConfig,
+    pub auth: AuthConfig,
     pub qdrant: QdrantConfig,
     pub embedding: EmbeddingConfig,
     pub ingest: IngestConfig,
@@ -163,6 +164,11 @@ impl AppConfig {
                 "admin.settings_path must not be empty".into(),
             ));
         }
+        if self.auth.database_path.as_os_str().is_empty() {
+            return Err(KbError::Config(
+                "auth.database_path must not be empty".into(),
+            ));
+        }
         self.parsing.validate()?;
         rerank::validate_config(&self.rerank)?;
         Ok(())
@@ -170,8 +176,6 @@ impl AppConfig {
 
     fn trim(&mut self) {
         self.server.host = self.server.host.trim().to_string();
-        self.server.api_key = self.server.api_key.trim().to_string();
-        self.admin.access_key = self.admin.access_key.trim().to_string();
         self.qdrant.url = self.qdrant.url.trim().to_string();
         self.qdrant.api_key = self.qdrant.api_key.trim().to_string();
         self.embedding.local.model = self.embedding.local.model.trim().to_string();
@@ -185,19 +189,35 @@ impl AppConfig {
     }
 }
 
-/// Access and persistence for the management API.
+/// Persistence for the management API's runtime configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AdminConfig {
-    pub access_key: String,
     pub settings_path: PathBuf,
 }
 
 impl Default for AdminConfig {
     fn default() -> Self {
         Self {
-            access_key: String::new(),
             settings_path: PathBuf::from("./data/settings/runtime.json"),
+        }
+    }
+}
+
+/// The administrator's bootstrap password is read separately from the
+/// process environment and kept out of serializable configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthConfig {
+    pub database_path: PathBuf,
+    pub bootstrap_username: String,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            database_path: PathBuf::from("./data/settings/identity.sqlite3"),
+            bootstrap_username: "admin".into(),
         }
     }
 }
@@ -208,7 +228,6 @@ impl Default for AdminConfig {
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
-    pub api_key: String,
     pub max_body_mb: usize,
     pub request_timeout_secs: u64,
 }
@@ -216,9 +235,8 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            host: "0.0.0.0".to_string(),
+            host: "127.0.0.1".to_string(),
             port: 8080,
-            api_key: String::new(),
             max_body_mb: 32,
             request_timeout_secs: 300,
         }

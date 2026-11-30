@@ -16,7 +16,6 @@ use kb_core::rerank::{build_reranker, RerankProvider};
 use kb_core::service::KnowledgeBaseService;
 use kb_core::store::QdrantStore;
 use serde::Serialize;
-use subtle::ConstantTimeEq;
 
 use crate::build_embedder;
 
@@ -50,7 +49,6 @@ pub(crate) struct EmbeddingProbe {
 pub struct Management {
     active: RwLock<ActiveSettings>,
     updates: tokio::sync::Mutex<()>,
-    access_key: String,
     upload_timeout: Duration,
     startup_embedding: EmbeddingConfig,
 }
@@ -83,7 +81,6 @@ impl Management {
                 config.rerank.candidate_limit,
                 upload,
             );
-        let access_key = config.admin.access_key.clone();
         let upload_timeout = Duration::from_secs(
             config
                 .server
@@ -99,7 +96,6 @@ impl Management {
                 reranker,
             }),
             updates: tokio::sync::Mutex::new(()),
-            access_key,
             upload_timeout,
             startup_embedding,
         })
@@ -121,14 +117,6 @@ impl Management {
 
     pub(crate) fn upload_timeout(&self) -> Duration {
         self.upload_timeout
-    }
-
-    pub(crate) fn enabled(&self) -> bool {
-        !self.access_key.is_empty()
-    }
-
-    pub(crate) fn accepts(&self, token: &str) -> bool {
-        self.enabled() && bool::from(self.access_key.as_bytes().ct_eq(token.as_bytes()))
     }
 
     pub(crate) fn view(&self) -> SettingsView {

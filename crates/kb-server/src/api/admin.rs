@@ -1,15 +1,14 @@
 //! Administration routes and the embedded browser client.
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
-use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use kb_core::error::KbError;
 use kb_core::models::{DocumentChunk, DocumentSummary, Page};
+use kb_core::namespace::CollectionScope;
 use serde::Deserialize;
-use serde_json::json;
 
 use super::handlers::{rejection, ApiResult};
 use crate::error::ApiError;
@@ -57,36 +56,6 @@ pub(super) async fn prevent_cache(mut response: Response) -> Response {
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
-}
-
-pub(super) async fn require_admin(
-    State(state): State<HttpState>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let Some(management) = state.management().filter(|manager| manager.enabled()) else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": {
-                "code": "ADMIN_DISABLED",
-                "message": "set KB_ADMIN__ACCESS_KEY to enable the management API"
-            }})),
-        )
-            .into_response();
-    };
-
-    let token = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    if !token.is_some_and(|value| management.accepts(value)) {
-        return ApiError(KbError::Unauthorized(
-            "invalid management access key".into(),
-        ))
-        .into_response();
-    }
-    next.run(request).await
 }
 
 pub(super) async fn get_settings(State(state): State<HttpState>) -> ApiResult<Json<SettingsView>> {
@@ -182,29 +151,33 @@ fn default_limit() -> u32 {
 
 pub(super) async fn list_documents(
     State(state): State<HttpState>,
+    Extension(scope): Extension<CollectionScope>,
     Path(collection): Path<String>,
     query: Result<Query<PageQuery>, QueryRejection>,
 ) -> ApiResult<Json<Page<DocumentSummary>>> {
     let Query(query) = query.map_err(rejection)?;
+    let physical = scope.read_name(&collection)?;
     Ok(Json(
         state
             .service()
-            .list_documents(&collection, query.limit, query.cursor.as_deref())
+            .list_documents(&physical, query.limit, query.cursor.as_deref())
             .await?,
     ))
 }
 
 pub(super) async fn document_chunks(
     State(state): State<HttpState>,
+    Extension(scope): Extension<CollectionScope>,
     Path(collection): Path<String>,
     query: Result<Query<ChunkQuery>, QueryRejection>,
 ) -> ApiResult<Json<Page<DocumentChunk>>> {
     let Query(query) = query.map_err(rejection)?;
+    let physical = scope.read_name(&collection)?;
     Ok(Json(
         state
             .service()
             .document_chunks(
-                &collection,
+                &physical,
                 &query.doc_id,
                 query.limit,
                 query.cursor.as_deref(),

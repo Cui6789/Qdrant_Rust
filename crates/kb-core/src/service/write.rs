@@ -8,13 +8,14 @@ use uuid::Uuid;
 
 use super::payload::{
     chunk_payload_matches, doc_filter, hash_filter, metadata_matches, metadata_payload,
-    payload_for, payload_str, to_qdrant_payload, validate_collection_name, validate_doc_id,
+    payload_for, payload_str, to_qdrant_payload, validate_doc_id,
 };
 use super::KnowledgeBaseService;
 use crate::error::{KbError, Result};
 use crate::ingest::chunker::{chunk_document, Chunk};
 use crate::ingest::parser::parse_text;
 use crate::models::{DocumentFormat, DocumentMetadata, IngestResult};
+use crate::namespace::validate_storage_name;
 
 /// Number of leading chunks summarized in [`IngestEvent::Chunked`].
 const PREVIEW_CHUNKS: usize = 8;
@@ -103,7 +104,7 @@ impl KnowledgeBaseService {
         input: IngestInput,
         observer: &(dyn Fn(IngestEvent) + Send + Sync),
     ) -> Result<IngestResult> {
-        validate_collection_name(collection)?;
+        validate_storage_name(collection)?;
         self.check_collection_dimension(collection).await?;
 
         let parsed = parse_text(&input.text, input.format)?;

@@ -9,9 +9,6 @@ x-app-build: &app-build
 services:
   qdrant:
     image: qdrant/qdrant:v1.20.2
-    ports:
-      - "127.0.0.1:${QDRANT_HTTP_PORT:-6333}:6333"
-      - "127.0.0.1:${QDRANT_GRPC_PORT:-6334}:6334"
     volumes:
       - qdrant-storage:/qdrant/storage
     healthcheck:
@@ -33,15 +30,16 @@ services:
       KB_CONFIG: /app/config/config.toml
       KB_SERVER__HOST: 0.0.0.0
       KB_SERVER__PORT: "8080"
-      KB_SERVER__API_KEY: ${KB_SERVER__API_KEY:-}
       KB_SERVER__MAX_BODY_MB: ${KB_SERVER__MAX_BODY_MB:-32}
       KB_SERVER__REQUEST_TIMEOUT_SECS: ${KB_SERVER__REQUEST_TIMEOUT_SECS:-300}
       KB_QDRANT__URL: http://qdrant:6334
       KB_QDRANT__API_KEY: ${KB_QDRANT__API_KEY:-}
       KB_QDRANT__TIMEOUT_SECS: ${KB_QDRANT__TIMEOUT_SECS:-30}
       KB_QDRANT__STARTUP_RETRY_SECS: ${KB_QDRANT__STARTUP_RETRY_SECS:-30}
-      KB_ADMIN__ACCESS_KEY: ${KB_ADMIN__ACCESS_KEY:-}
       KB_ADMIN__SETTINGS_PATH: /data/settings/runtime.json
+      KB_AUTH__DATABASE_PATH: /data/settings/identity.sqlite3
+      KB_AUTH__BOOTSTRAP_USERNAME: ${KB_AUTH__BOOTSTRAP_USERNAME:-admin}
+      KB_AUTH__BOOTSTRAP_PASSWORD: ${KB_AUTH__BOOTSTRAP_PASSWORD:-}
       DASHBOARD_HOST: 0.0.0.0
       DASHBOARD_PORT: "8090"
 

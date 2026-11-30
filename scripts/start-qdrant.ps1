@@ -62,7 +62,12 @@ if (-not (Test-Path $QdrantExe)) {
 }
 
 Write-Host "Starting $QdrantExe (working directory: $QdrantDir)"
-Start-Process -FilePath $QdrantExe -WorkingDirectory $QdrantDir
+$env:QDRANT__SERVICE__HOST = "127.0.0.1"
+# Keep the existing storage directory and permit long paths for scoped collections.
+if (-not $env:QDRANT__STORAGE__STORAGE_PATH -and $QdrantDir -match '^[A-Za-z]:') {
+    $env:QDRANT__STORAGE__STORAGE_PATH = '\\?\' + (Join-Path $QdrantDir "storage")
+}
+Start-Process -FilePath $QdrantExe -WorkingDirectory $QdrantDir -WindowStyle Hidden
 
 $deadline = (Get-Date).AddSeconds(30)
 while ((Get-Date) -lt $deadline) {

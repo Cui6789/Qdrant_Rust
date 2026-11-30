@@ -2,19 +2,22 @@
 
 use axum::extract::multipart::MultipartRejection;
 use axum::extract::{Multipart, Path, State};
-use axum::Json;
+use axum::{Extension, Json};
 use kb_core::error::KbError;
 use kb_core::ingest::upload::{ParsingProvider, UploadInput};
 use kb_core::models::{DocumentFormat, DocumentMetadata, IngestResult};
+use kb_core::namespace::CollectionScope;
 
 use super::handlers::{rejection, ApiResult};
 use crate::state::HttpState;
 
 pub async fn upload_document(
     State(state): State<HttpState>,
+    Extension(scope): Extension<CollectionScope>,
     Path(collection): Path<String>,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> ApiResult<Json<IngestResult>> {
+    let physical = scope.write_name(&collection)?;
     let mut multipart = multipart.map_err(rejection)?;
     let mut file = None;
     let mut filename = String::new();
@@ -64,7 +67,5 @@ pub async fn upload_document(
         parser: parser.as_deref().map(ParsingProvider::parse).transpose()?,
         metadata,
     };
-    Ok(Json(
-        state.service().ingest_upload(&collection, input).await?,
-    ))
+    Ok(Json(state.service().ingest_upload(&physical, input).await?))
 }

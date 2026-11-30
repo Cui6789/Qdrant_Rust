@@ -9,7 +9,7 @@
 - **中文友好**：按 Unicode 字符数切块，默认 `bge-small-zh-v1.5`（512 维），内置模型推荐的查询/文档前缀。
 - **幂等注入与自愈对账**：基于 `content_hash` 与确定性 point id；重复注入跳过 embedding，失败重试可自动补齐/清理残缺数据。
 - **元数据与过滤**：`source`、`title`、`tags`、`extra` 元数据；检索可按 `source`、`doc_ids`、`tags_any` 过滤。
-- **稳健的 HTTP 层**：Bearer 鉴权（可选）、请求体大小限制、统一超时、稳定的错误码信封。
+- **账号认证与三级知识库**：用户凭账号密码登录，个人知识库仅本人可用，部门成员共写，公司全员可读、管理员写入。
 - **两阶段检索**：Qdrant 向量召回后可使用本地 BGE 或兼容 API 重排，保留两个阶段的分数。
 - **向量库管理**：在 `/admin/` 查看集合和文档、浏览切块、检索、上传、删除，并统一管理嵌入、重排、解析和供应商密钥。
 - **Docker Compose**：同时启动 Qdrant、知识库 API、管理端和可视化工作台，持久化 Qdrant 数据、模型缓存及后台配置。
@@ -111,7 +111,10 @@ Copy-Item config\config.example.toml config\config.toml
 # 3. 可选：国内网络加速模型下载
 $env:HF_ENDPOINT = "https://hf-mirror.com"
 
-# 4. 启动服务（首次会下载并加载模型，日志中出现 "embedding provider ready"）
+# 4. 首次启动时输入初始管理员密码，然后启动服务
+$env:KB_AUTH__BOOTSTRAP_PASSWORD = [System.Net.NetworkCredential]::new(
+    "", (Read-Host "初始管理员密码" -AsSecureString)
+).Password
 cargo run -p kb-server
 
 # 5. 健康检查
@@ -121,18 +124,18 @@ curl.exe -s http://localhost:8080/health
 健康输出示例：
 
 ```json
-{"status":"ok","qdrant":"ok","embedding":{"provider":"local","model":"bge-small-zh-v1.5","dimension":512}}
+{"status":"ok","qdrant":"ok"}
 ```
 
-Qdrant 未就绪时服务会在 `qdrant.startup_retry_secs`（默认 30 秒）内重试，超时后启动失败。
+首次启动创建 `admin`，可通过 `KB_AUTH__BOOTSTRAP_USERNAME` 指定其他账号。账号库创建成功后，后续启动无需提供初始密码。密码至少 12 个字符，最多 256 个 UTF-8 字节。Qdrant 未就绪时，服务会在 `qdrant.startup_retry_secs` 内重试，默认 30 秒。
 
 ### 方式 B：Docker Compose
 
 ```powershell
-# 首次创建配置，已有 .env 时保留现有值。
-if (!(Test-Path .env)) { Copy-Item .env.example .env }
-# 在 .env 中设置随机的 KB_ADMIN__ACCESS_KEY，按需设置 KB_SERVER__API_KEY。
-
+# 首次启动时输入初始管理员密码
+$env:KB_AUTH__BOOTSTRAP_PASSWORD = [System.Net.NetworkCredential]::new(
+    "", (Read-Host "初始管理员密码" -AsSecureString)
+).Password
 docker compose up -d --build
 curl.exe -fsS http://127.0.0.1:8080/health
 ```
@@ -142,7 +145,8 @@ curl.exe -fsS http://127.0.0.1:8080/health
 - 从旧 Compose 配置升级时，先停止并移除旧的 `kb-dashboard` 容器（不删除卷），释放 8090；现在同一个 `kb-server` 容器监听两个端口。
 - 首次构建需要网络下载 Rust 依赖与 ONNX Runtime；首次启动会下载本地模型。
 - `docker compose down` 停止服务并保留数据。运行 `docker compose logs -f kb-server` 查看启动过程。
-- Qdrant 的 REST 6333 和 gRPC 6334 默认只绑定本机。容器内使用 `http://qdrant:6334`。
+- Compose 在容器网络内通过 `http://qdrant:6334` 访问 Qdrant，宿主机只发布应用端口。遵循相同的网络边界部署外部 Qdrant，只允许后端连接。对外提供应用时，通过 HTTPS 反向代理传输密码和会话令牌。
+- `./data/settings` 保存账号库和生效的模型设置。升级或迁移时，要与 Qdrant 数据一起保留。账号及部门的内部 ID 用于定位现有知识库。
 
 ## 可视化工作台
 
@@ -170,14 +174,22 @@ cargo run -p kb-server
 powershell -ExecutionPolicy Bypass -File .\scripts\start-dashboard.ps1
 ```
 
-- 工作台没有登录鉴权，默认只绑定 `127.0.0.1`，不要直接暴露到公网。
+- 工作台使用账号密码登录。在顶部切换个人知识库、所属部门和公司知识库。
 - 详细说明、API 参考与安全注意事项见 [docs/dashboard.md](docs/dashboard.md)。
 
 ## 向量库后台管理
 
-在 `http://127.0.0.1:8080/admin/` 输入 `KB_ADMIN__ACCESS_KEY`。可以创建及删除集合，以文档 ID 查找和删除文档，逐页查看文档与切块，提交文本、上传文件并验证检索结果。
+管理员使用账号密码登录 `http://127.0.0.1:8080/admin/`，也可从工作台进入同源后台。后台可创建部门和账号，为用户分配一个或多个部门、设定角色、重置密码或停用账号。密码以 Argon2id 哈希保存在 SQLite 中。重置密码或停用账号会撤销该账号现有会话。
 
-后台设置保存成功后，工作台和 REST API 的新请求会使用同一套配置；已提交的入库任务继续使用提交时的模型。`admin.settings_path` 保存管理员编辑过的字段，服务重启后在 TOML 和环境变量之上应用这些值。API 只返回密钥是否已设置。密钥原文写入服务端配置文件，请限制对该路径的读取权限。`KB_SERVER__API_KEY` 用于 `/v1`，管理密钥用于 `/admin/api`。
+| 知识库 | 读取 | 创建、写入和删除 |
+|---|---|---|
+| 个人 | 创建者本人 | 创建者本人 |
+| 部门 | 当前部门成员 | 当前部门成员 |
+| 公司 | 所有已登录账号 | 管理员 |
+
+各个人账号、各部门和公司使用独立的 Qdrant 集合。同名集合可出现在不同范围。现有集合的名称和数据继续保留在公司知识库。管理员需取得相应部门成员资格才能访问该部门的库，个人库始终按当前登录账号定位。公司知识库可在后台创建集合、上传文件、浏览文档和运行检索。
+
+嵌入和重排模型均由管理员统一配置。保存后，工作台和 REST API 的新请求使用更新的模型。已提交的入库任务继续使用提交时的模型。`admin.settings_path` 持久化管理员编辑的设置并在重启时加载。供应商密钥由服务端保存，管理 API 只返回密钥是否已设置。
 
 ### 嵌入模型
 
@@ -220,11 +232,14 @@ Qdrant 根据查询向量、过滤条件和 `score_threshold` 召回候选，重
 
 | 键 | 默认值 | 环境变量 | 说明 |
 |---|---|---|---|
-| `server.host` | `0.0.0.0` | `KB_SERVER__HOST` | 监听地址 |
+| `server.host` | `127.0.0.1` | `KB_SERVER__HOST` | 应用监听地址 |
 | `server.port` | `8080` | `KB_SERVER__PORT` | 监听端口，必须 > 0 |
-| `server.api_key` | `""` | `KB_SERVER__API_KEY` | 非空时 `/v1` 需要 `Authorization: Bearer <key>`；`/health` 不鉴权 |
 | `server.max_body_mb` | `32` | `KB_SERVER__MAX_BODY_MB` | 请求体上限（MB），必须 > 0；超出返回 413 |
 | `server.request_timeout_secs` | `300` | `KB_SERVER__REQUEST_TIMEOUT_SECS` | 单请求超时（秒），必须 > 0；超时返回 408 |
+| `auth.database_path` | `./data/settings/identity.sqlite3` | `KB_AUTH__DATABASE_PATH` | 账号、会话和部门的 SQLite 数据库 |
+| `auth.bootstrap_username` | `admin` | `KB_AUTH__BOOTSTRAP_USERNAME` | 首次启动创建的管理员账号 |
+| — | — | `KB_AUTH__BOOTSTRAP_PASSWORD` | 首次启动需要的初始管理员密码 |
+| `admin.settings_path` | `./data/settings/runtime.json` | `KB_ADMIN__SETTINGS_PATH` | 后台生效设置 |
 | `qdrant.url` | `http://localhost:6334` | `KB_QDRANT__URL` | Qdrant **gRPC** 地址，不可用 6333 |
 | `qdrant.api_key` | `""` | `KB_QDRANT__API_KEY` | Qdrant Cloud 等场景的 API key |
 | `qdrant.timeout_secs` | `30` | `KB_QDRANT__TIMEOUT_SECS` | Qdrant 请求超时 |
@@ -351,15 +366,20 @@ dimensions = 1024
 
 ### 管理 API
 
-以下接口使用同一个管理员访问密钥，通过 `Authorization: Bearer <key>` 鉴权：
+以下接口要求管理员登录后签发的会话令牌。
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
+| GET / POST | `/admin/api/users` | 列表或创建账号。创建字段为 `username`、`password`、可选 `role` 和 `departments` |
+| PATCH | `/admin/api/users/{id}` | 更新指定账号的 `active`、`role`、`password` 或 `departments`。提供 `departments` 时替换整个部门列表 |
+| GET / POST | `/admin/api/departments` | 列表或创建部门。创建字段为 `slug` 和 `name` |
 | GET / PATCH | `/admin/api/settings` | 查看生效设置、保存变更字段 |
 | POST | `/admin/api/settings/embedding/probe` | 使用当前模型测试，返回模型、维度、耗时、样本和范数 |
 | DELETE | `/admin/api/settings/embedding` | 清除嵌入覆盖项，恢复到 TOML 和环境变量定义的启动配置 |
 | POST | `/admin/api/settings/rerank/probe` | 使用固定问题和示例片段测试当前重排 |
 | POST | `/admin/api/settings/parsing/probe` | 使用固定样例测试当前解析，不入库 |
+
+`role` 为 `user` 或 `admin`。账号中的 `departments` 写入字段为部门 slug 的数组，读取时返回部门对象。
 
 ### 更换模型或维度需要重新入库
 
@@ -372,7 +392,7 @@ dimensions = 1024
 
 正确流程：
 
-1. 在管理后台切换模型或维度（确认 `/health` 中的 `embedding.model` / `dimension` 为新值）；
+1. 在管理后台切换模型或维度（登录后通过 `/v1/health` 检查当前模型和维度）。
 2. 用新名称创建集合：`POST /v1/collections {"name":"docs_v2"}`；
 3. 按原文档重新注入（建议保留原始文档，脚本可从 `source` 重建）；
 4. 客户端切到新集合，确认无误后删除旧集合。
@@ -385,13 +405,24 @@ dimensions = 1024
 
 - Base URL：`http://localhost:8080`，业务接口统一前缀 `/v1`。
 - 请求/响应均为 JSON（上传接口为 `multipart/form-data`）。
-- 若配置了 `server.api_key`，所有 `/v1` 请求都要带：
+- 通过 `POST /auth/login` 提交 `{"username":"…","password":"…"}`。返回 `token`、`expires_in`（秒）和 `user`。会话有效期为 24 小时。`GET /auth/me` 返回当前角色及部门，`POST /auth/logout` 撤销当前会话。
+- `/v1`、`/api`、`/admin/api` 和登录后的会话接口均使用以下请求头。
 
   ```
-  Authorization: Bearer <your-key>
+  Authorization: Bearer <session-token>
   ```
 
-  `/health` 不需要鉴权。
+- 集合、文档及检索接口用 `scope=personal`、`scope=department&department=<slug>` 或 `scope=company` 选择知识库。默认是公司知识库，示例中的写操作需要管理员。普通账号可以在自己的个人库运行相同示例，例如 `POST /v1/collections?scope=personal`。
+
+  以下 PowerShell 示例使用已登录账号的会话令牌。
+
+  ```powershell
+  $account = Get-Credential
+  $credentials = @{ username = $account.UserName; password = $account.GetNetworkCredential().Password }
+  $session = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/auth/login `
+    -ContentType 'application/json' -Body ($credentials | ConvertTo-Json -Compress)
+  $token = $session.token
+  ```
 - 错误响应统一为：
 
   ```json
@@ -402,7 +433,7 @@ dimensions = 1024
 - Windows PowerShell 5.1 会按系统 ANSI 代码页传递命令行参数，含中文的 JSON 建议先保存为 UTF-8 文件再发送：
 
   ```powershell
-  curl.exe -s -X POST http://localhost:8080/v1/collections/docs/documents `
+  curl.exe -s -X POST -H "Authorization: Bearer $token" http://localhost:8080/v1/collections/docs/documents `
     -H "Content-Type: application/json" --data-binary "@ingest.json"
   ```
 
@@ -423,12 +454,11 @@ Qdrant 正常时返回 `200`：
 ```json
 {
   "status": "ok",
-  "qdrant": "ok",
-  "embedding": {"provider": "local", "model": "bge-small-zh-v1.5", "dimension": 512}
+  "qdrant": "ok"
 }
 ```
 
-Qdrant 不可用时返回 `503`，`status` 为 `degraded`、`qdrant` 为 `unavailable`。
+Qdrant 不可用时返回 `503`，`status` 为 `degraded`、`qdrant` 为 `unavailable`。登录后调用 `GET /v1/health` 可查看模型和向量维度。
 
 ### 2. 集合列表
 
@@ -437,7 +467,7 @@ GET /v1/collections
 ```
 
 ```powershell
-curl.exe -s http://localhost:8080/v1/collections
+curl.exe -s -H "Authorization: Bearer $token" http://localhost:8080/v1/collections
 ```
 
 ```json
@@ -457,7 +487,7 @@ POST /v1/collections
 ```
 
 ```powershell
-curl.exe -s -X POST http://localhost:8080/v1/collections `
+curl.exe -s -X POST -H "Authorization: Bearer $token" http://localhost:8080/v1/collections `
   -H "Content-Type: application/json" `
   -d '{"name":"docs"}'
 ```
@@ -477,7 +507,7 @@ GET /v1/collections/{name}
 ```
 
 ```powershell
-curl.exe -s http://localhost:8080/v1/collections/docs
+curl.exe -s -H "Authorization: Bearer $token" http://localhost:8080/v1/collections/docs
 ```
 
 ```json
@@ -493,7 +523,7 @@ DELETE /v1/collections/{name}
 ```
 
 ```powershell
-curl.exe -s -i -X DELETE http://localhost:8080/v1/collections/docs
+curl.exe -s -i -X DELETE -H "Authorization: Bearer $token" http://localhost:8080/v1/collections/docs
 ```
 
 成功返回 `204 No Content`，无响应体。不存在返回 `404 COLLECTION_NOT_FOUND`。
@@ -514,7 +544,7 @@ POST /v1/collections/{name}/documents
 | `metadata` | object | 否 | `source`、`title`、`tags`（字符串数组）、`extra`（任意 JSON 对象） |
 
 ```powershell
-curl.exe -s -X POST http://localhost:8080/v1/collections/docs/documents `
+curl.exe -s -X POST -H "Authorization: Bearer $token" http://localhost:8080/v1/collections/docs/documents `
   -H "Content-Type: application/json" `
   -d '{"doc_id":"handbook","text":"# 员工手册\n\n年假需在 HR 系统提交申请，审批通过后生效。","format":"markdown","metadata":{"source":"handbook.md","title":"员工手册","tags":["hr","policy"],"extra":{"dept":"HR"}}}'
 ```
@@ -562,7 +592,7 @@ Multipart 字段：
 UTF-8 上传（默认）：
 
 ```powershell
-curl.exe -s -X POST http://localhost:8080/v1/collections/docs/documents/upload `
+curl.exe -s -X POST -H "Authorization: Bearer $token" http://localhost:8080/v1/collections/docs/documents/upload `
   -F "file=@handbook.md" `
   -F "doc_id=handbook" `
   -F "source=handbook.md" `
@@ -573,7 +603,7 @@ curl.exe -s -X POST http://localhost:8080/v1/collections/docs/documents/upload `
 GBK/GB18030 文件：
 
 ```powershell
-curl.exe -s -X POST http://localhost:8080/v1/collections/docs/documents/upload `
+curl.exe -s -X POST -H "Authorization: Bearer $token" http://localhost:8080/v1/collections/docs/documents/upload `
   -F "file=@legacy.txt" `
   -F "doc_id=legacy" `
   -F "encoding=gbk"
@@ -581,11 +611,11 @@ curl.exe -s -X POST http://localhost:8080/v1/collections/docs/documents/upload `
 
 `format` 与 `encoding` 由原生解析器使用。响应与文本注入相同（`IngestResult`）。请求超过 `server.max_body_mb` 返回 `413 PAYLOAD_TOO_LARGE`，编码标签或字节非法时返回 `400 INVALID_ENCODING`。上传路由为解析额外预留 `parsing.mineru.timeout_secs`。
 
-通过本地 MinerU 上传 PDF（配置 Bearer 时以实际值替换 `$key`）：
+通过本地 MinerU 上传 PDF：
 
 ```powershell
 curl.exe -fsS http://127.0.0.1:8080/v1/collections/docs/documents/upload `
-  -H "Authorization: Bearer $key" -F "file=@handbook.pdf" `
+  -H "Authorization: Bearer $token" -F "file=@handbook.pdf" `
   -F "parser=mineru_local" -F "doc_id=handbook"
 ```
 
@@ -605,7 +635,7 @@ POST /v1/collections/{name}/search
 | `filter` | object | 否 | `source`（精确匹配）、`doc_ids`（任一匹配）、`tags_any`（任一标签匹配）；字段之间 AND |
 
 ```powershell
-curl.exe -s -X POST http://localhost:8080/v1/collections/docs/search `
+curl.exe -s -X POST -H "Authorization: Bearer $token" http://localhost:8080/v1/collections/docs/search `
   -H "Content-Type: application/json" `
   -d '{"query":"年假怎么申请","top_k":5,"score_threshold":0.2,"filter":{"tags_any":["hr"],"source":"handbook.md"}}'
 ```
@@ -643,14 +673,14 @@ DELETE /v1/collections/{name}/documents?doc_id=...
 `doc_id` 通过 query 参数传递（支持中文、空格、斜杠等任意 Unicode id）：
 
 ```powershell
-curl.exe -s -X DELETE -G http://localhost:8080/v1/collections/docs/documents `
+curl.exe -s -X DELETE -G -H "Authorization: Bearer $token" http://localhost:8080/v1/collections/docs/documents `
   --data-urlencode "doc_id=handbook"
 ```
 
 含 Unicode 的 id：
 
 ```powershell
-curl.exe -s -X DELETE -G http://localhost:8080/v1/collections/docs/documents `
+curl.exe -s -X DELETE -G -H "Authorization: Bearer $token" http://localhost:8080/v1/collections/docs/documents `
   --data-urlencode "doc_id=手册/2026 版"
 ```
 
@@ -668,13 +698,15 @@ curl.exe -s -X DELETE -G http://localhost:8080/v1/collections/docs/documents `
 |---:|---|---|
 | 400 | `VALIDATION_ERROR` | 参数非法（集合名、`doc_id`、`top_k`、空 query、空文档）、请求 JSON 结构错误、JSON 文档解析失败 |
 | 400 | `INVALID_ENCODING` | 编码标签不支持，或字节在指定编码下非法 |
-| 401 | `UNAUTHORIZED` | Bearer token 缺失或错误 |
+| 401 | `UNAUTHORIZED` | 登录凭证无效或会话缺失、无效、已过期 |
+| 403 | `FORBIDDEN` | 缺少当前部门成员资格或管理员权限 |
 | 404 | `COLLECTION_NOT_FOUND` | 集合不存在 |
 | 408 | `REQUEST_TIMEOUT` | 超过 `server.request_timeout_secs` |
 | 409 | `COLLECTION_EXISTS` | 创建重名集合 |
 | 409 | `EMBEDDING_DIM_MISMATCH` | 集合向量维度与当前 embedding 模型不符 |
 | 413 | `PAYLOAD_TOO_LARGE` | 请求体超过 `server.max_body_mb` |
 | 415 | `UNSUPPORTED_FORMAT` | `format` 不是 `text`/`markdown`/`html`/`json` |
+| 429 | `TOO_MANY_REQUESTS` | 登录尝试过多 |
 | 500 | `INTERNAL` | 配置、IO 或其它内部错误 |
 | 502 | `EMBEDDING_ERROR` | 本地/API embedding 失败（含重试后仍失败） |
 | 502 | `RERANK_ERROR` | 候选重排失败 |
@@ -749,8 +781,7 @@ import httpx
 
 BASE = "http://localhost:8080"
 HEADERS = {
-    # server.api_key 为空时删除这一行
-    "Authorization": "Bearer <your-key>",
+    "Authorization": "Bearer <session-token>",
 }
 
 
@@ -812,8 +843,7 @@ with httpx.Client(timeout=60.0) as client:
 const BASE = "http://localhost:8080";
 const HEADERS: Record<string, string> = {
   "Content-Type": "application/json",
-  // server.api_key 为空时删除这一行
-  Authorization: "Bearer <your-key>",
+  Authorization: "Bearer <session-token>",
 };
 
 async function ensureCollection(name: string): Promise<void> {
@@ -891,7 +921,7 @@ cargo build --no-default-features -p kb-server
 与 Qdrant 相关的集成测试在未设置 `KB_TEST_QDRANT_URL` 时会打印跳过信息并直接返回（需加 `--nocapture` 才能看到）：
 
 ```powershell
-# 前提：Qdrant 已在 6334 端口运行（scripts/start-qdrant.ps1 或 docker compose up qdrant）
+# 前提：在宿主机启动独立的 Qdrant 测试实例（例如 scripts/start-qdrant.ps1）
 $env:KB_TEST_QDRANT_URL = "http://127.0.0.1:6334"
 cargo test --locked --workspace -- --test-threads=1
 ```
@@ -937,7 +967,7 @@ cargo test -p kb-core embeds_chinese_text_with_bge_small_zh -- --ignored --nocap
 - **6333**：Qdrant 的 REST API 与 Web Dashboard（`http://localhost:6333/dashboard`）。
 - **6334**：Qdrant 的 gRPC 接口，本服务使用它。
 - `KB_QDRANT__URL` 必须指向 gRPC 端口（默认 `http://localhost:6334`）。误配成 6333 会在启动/健康检查时报 Qdrant 连接错误。
-- Docker Compose 把 REST 和 gRPC 分别发布到本机的 `127.0.0.1:6333` 和 `127.0.0.1:6334`。容器内使用 `http://qdrant:6334`。
+- Docker Compose 让后端在容器网络内使用 `http://qdrant:6334`。在宿主机运行集成测试时，应使用独立 Qdrant 实例。
 
 ### 本地模型下载失败 / 很慢
 
@@ -993,14 +1023,13 @@ Qdrant 的数据默认写入 `.tools\qdrant`，重启 Qdrant 或 kb-server 都�
 
 ### 已知限制
 
-- **单实例写协调**：条带锁只在进程内有效；多副本并发写同一文档无保证。v1 要求单写实例。
+- **单实例写协调**：条带锁只在进程内有效；多副本并发写同一文档无保证。v1 要求单写实例。权限变更适用于后续请求，已接受的入库任务可继续执行。
 - **同步注入**：API 请求等待入库完成。文件上传增加独立的 MinerU 解析预算，可通过 `parsing.mineru.timeout_secs` 调整。
 - **整篇重写**：文档内容变化会重新 embedding 全部块，不做增量块级 diff。
 - **候选来自稠密向量**：重排作用于 Qdrant 已召回的候选。
 - **文档格式取决于解析后端**：PDF、Office 文档和图片的支持范围由 MinerU 服务及模型决定。
 - **模型迁移需手动**：没有集合级 embedding 配置与自动重建；新旧模型即使维度相同也应分别使用不同集合。
 - **编码不自动探测**：上传必须显式声明 gbk/gb18030，否则按 UTF-8 处理。
-- **服务级鉴权**：REST API 和管理 API 使用各自的全局 Bearer 密钥。
 - **检索上限**：`top_k` 最大 50；集合列表一次性返回全部集合。
 - **`extra` 不可过滤**：v1 只支持 `source`/`doc_ids`/`tags_any`。
 - **版本固定**：面向 Qdrant 1.20.x 与 `qdrant-client` 1.20.0；跨大版本升级需重新验证。
@@ -1013,4 +1042,4 @@ Qdrant 的数据默认写入 `.tools\qdrant`，重启 Qdrant 或 kb-server 都�
 - 从网页 URL 抓取内容并入库。
 - 多实例写入协调（分布式锁/单写路由）与集合级配置。
 - 更细粒度鉴权、配额、审计日志与 Prometheus 指标。
-- 自动 embedding 模型和维度迁移工具。管理端可进一步支持多租户、审计和批量任务。
+- 自动 embedding 模型和维度迁移工具。

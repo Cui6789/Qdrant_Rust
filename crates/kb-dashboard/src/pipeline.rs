@@ -13,7 +13,10 @@ use crate::state::AppState;
 /// Everything needed to start one ingestion job.
 pub struct PreparedPipeline {
     pub job_id: String,
+    /// Logical collection name shown in the dashboard.
     pub collection: String,
+    /// Physical collection name used by the trusted core service and store.
+    pub physical_collection: String,
     pub input: IngestInput,
     pub points_before: u64,
     pub service: Arc<KnowledgeBaseService>,
@@ -71,6 +74,7 @@ fn lock_jobs(state: &AppState) -> std::sync::MutexGuard<'_, crate::state::JobSto
 async fn run(state: AppState, prepared: PreparedPipeline) {
     let job_id = prepared.job_id.clone();
     let collection = prepared.collection.clone();
+    let physical_collection = prepared.physical_collection.clone();
     let started = prepared.started;
 
     {
@@ -212,14 +216,14 @@ async fn run(state: AppState, prepared: PreparedPipeline) {
 
     let outcome = prepared
         .service
-        .ingest_document_observed(&collection, prepared.input, &observer)
+        .ingest_document_observed(&physical_collection, prepared.input, &observer)
         .await;
 
     match outcome {
         Ok(result) => {
             let points_after = state
                 .store
-                .count(&collection, None)
+                .count(&physical_collection, None)
                 .await
                 .unwrap_or(prepared.points_before);
             let (chunk_previews, vector_preview, mut dimension, vector_norm) = {

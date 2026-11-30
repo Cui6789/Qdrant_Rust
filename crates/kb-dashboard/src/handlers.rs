@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{SecondsFormat, Utc};
@@ -24,6 +24,7 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::pipeline::{self, PreparedPipeline};
 use crate::state::{AppState, DEFAULT_DOC_SCAN_LIMIT, MAX_DOC_SCAN_LIMIT};
+use crate::AccessContext;
 
 /// Handler result alias.
 type ApiResult<T> = Result<T, ApiError>;
@@ -49,8 +50,11 @@ pub struct DocumentQuery {
 }
 
 /// `GET /api/health`.
-pub async fn health(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
-    let (qdrant, _) = collections_and_status(&state).await;
+pub async fn health(
+    State(state): State<AppState>,
+    Extension(access): Extension<AccessContext>,
+) -> (StatusCode, Json<Value>) {
+    let (qdrant, _) = collections_and_status(&state, &access).await;
     let embedding = state.embedding_status();
     let status = if qdrant.ready { "ok" } else { "degraded" };
     let code = if qdrant.ready {
@@ -70,8 +74,11 @@ pub async fn health(State(state): State<AppState>) -> (StatusCode, Json<Value>) 
 }
 
 /// `GET /api/overview`.
-pub async fn overview(State(state): State<AppState>) -> Json<OverviewResponse> {
-    let (qdrant, collections) = collections_and_status(&state).await;
+pub async fn overview(
+    State(state): State<AppState>,
+    Extension(access): Extension<AccessContext>,
+) -> Json<OverviewResponse> {
+    let (qdrant, collections) = collections_and_status(&state, &access).await;
     let embedding = state.embedding_status();
     let total_points = collections.iter().map(|item| item.points_count).sum();
     let max_dimension = collections
@@ -91,8 +98,11 @@ pub async fn overview(State(state): State<AppState>) -> Json<OverviewResponse> {
 }
 
 /// `GET /api/collections`.
-pub async fn list_collections(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let collections = state.store.list_collections().await?;
+pub async fn list_collections(
+    State(state): State<AppState>,
+    Extension(access): Extension<AccessContext>,
+) -> ApiResult<Json<Value>> {
+    let collections = state.store.list_scoped_collections(&access.scope).await?;
     let collections: Vec<CollectionSummary> = collections
         .into_iter()
         .map(|item| CollectionSummary {
@@ -107,14 +117,16 @@ pub async fn list_collections(State(state): State<AppState>) -> ApiResult<Json<V
 /// `POST /api/collections`.
 pub async fn create_collection(
     State(state): State<AppState>,
+    Extension(access): Extension<AccessContext>,
     payload: Result<Json<CreateCollectionRequest>, JsonRejection>,
 ) -> ApiResult<(StatusCode, Json<CollectionSummary>)> {
     let Json(request) = payload.map_err(json_rejection)?;
-    let collection = state.service().create_collection(&request.name).await?;
+    let physical = write_collection(&access, &request.name)?;
+    let collection = state.service().create_collection(&physical).await?;
     Ok((
         StatusCode::CREATED,
         Json(CollectionSummary {
-            name: collection.name,
+            name: request.name,
             points_count: collection.points_count,
             vector_size: collection.vector_size,
         }),
@@ -124,9 +136,11 @@ pub async fn create_collection(
 /// `DELETE /api/collections/{name}`.
 pub async fn delete_collection(
     State(state): State<AppState>,
+    Extension(access): Extension<AccessContext>,
     Path(name): Path<String>,
 ) -> ApiResult<Json<DeleteCollectionResponse>> {
-    state.service().delete_collection(&name).await?;
+    let physical = write_collection(&access, &name)?;
+    state.service().delete_collection(&physical).await?;
     Ok(Json(DeleteCollectionResponse {
         name,
         deleted: true,
@@ -136,16 +150,18 @@ pub async fn delete_collection(
 /// `GET /api/collections/{name}/documents`.
 pub async fn list_documents(
     State(state): State<AppState>,
+    Extension(access): Extension<AccessContext>,
     Path(collection): Path<String>,
     query: Result<Query<ListDocumentsQuery>, QueryRejection>,
 ) -> ApiResult<Json<DocumentListResponse>> {
     let Query(query) = query.map_err(query_rejection)?;
-    let info = state.store.collection_info(&collection).await?;
+    let physical = read_collection(&access, &collection)?;
+    let info = state.store.collection_info(&physical).await?;
     let limit = query
         .limit
         .unwrap_or(DEFAULT_DOC_SCAN_LIMIT)
         .clamp(100, MAX_DOC_SCAN_LIMIT);
-    let points = state.store.scroll_points(&collection, None, limit).await?;
+    let points = state.store.scroll_points(&physical, None, limit).await?;
     let scanned_points = points.len() as u64;
 
     let mut documents: BTreeMap<String, DocumentAccumulator> = BTreeMap::new();
@@ -193,15 +209,17 @@ pub async fn list_documents(
 /// `GET /api/collections/{name}/document?doc_id=...`.
 pub async fn document_detail(
     State(state): State<AppState>,
+    Extension(access): Extension<AccessContext>,
     Path(collection): Path<String>,
     query: Result<Query<DocumentQuery>, QueryRejection>,
 ) -> ApiResult<Json<DocumentDetailResponse>> {
     let Query(query) = query.map_err(query_rejection)?;
-    state.store.collection_info(&collection).await?;
+    let physical = read_collection(&access, &collection)?;
+    state.store.collection_info(&physical).await?;
     let points = state
         .store
         .scroll_points(
-            &collection,
+            &physical,
             Some(doc_filter(&query.doc_id)),
             DOCUMENT_CHUNK_LIMIT,
         )
@@ -259,13 +277,15 @@ pub async fn document_detail(
 /// `DELETE /api/collections/{name}/document?doc_id=...`.
 pub async fn delete_document(
     State(state): State<AppState>,
+    Extension(access): Extension<AccessContext>,
     Path(collection): Path<String>,
     query: Result<Query<DocumentQuery>, QueryRejection>,
 ) -> ApiResult<Json<DeleteDocumentResponse>> {
     let Query(query) = query.map_err(query_rejection)?;
+    let physical = write_collection(&access, &collection)?;
     let deleted_points = state
         .service()
-        .delete_document(&collection, &query.doc_id)
+        .delete_document(&physical, &query.doc_id)
         .await?;
     Ok(Json(DeleteDocumentResponse {
         doc_id: query.doc_id,
@@ -276,10 +296,12 @@ pub async fn delete_document(
 /// `POST /api/collections/{name}/search`.
 pub async fn search(
     State(state): State<AppState>,
+    Extension(access): Extension<AccessContext>,
     Path(collection): Path<String>,
     payload: Result<Json<SearchRequest>, JsonRejection>,
 ) -> ApiResult<Json<SearchResponse>> {
     let Json(request) = payload.map_err(json_rejection)?;
+    let physical = read_collection(&access, &collection)?;
     let query = request.query.trim();
     if query.is_empty() {
         return Err(ApiError::validation("检索内容不能为空"));
@@ -289,7 +311,7 @@ pub async fn search(
     let started = Instant::now();
     let hits = service
         .search(
-            &collection,
+            &physical,
             CoreSearchRequest {
                 query: query.to_string(),
                 top_k,
@@ -323,6 +345,7 @@ pub async fn search(
 /// `POST /api/pipeline/run`.
 pub async fn run_pipeline(
     State(state): State<AppState>,
+    Extension(access): Extension<AccessContext>,
     payload: Result<Json<PipelineRequest>, JsonRejection>,
 ) -> ApiResult<(StatusCode, Json<PipelineStartResponse>)> {
     let Json(request) = payload.map_err(json_rejection)?;
@@ -330,6 +353,7 @@ pub async fn run_pipeline(
         return Err(ApiError::validation("文档内容不能为空"));
     }
     validate_collection_name(&request.collection)?;
+    let physical_collection = write_collection(&access, &request.collection)?;
     let format = match request.format.as_deref() {
         Some(value) => DocumentFormat::parse(value)?,
         None => DocumentFormat::Text,
@@ -350,11 +374,11 @@ pub async fn run_pipeline(
     let dimension = service.embedder().dimension() as u64;
 
     let create_if_missing = request.create_collection.unwrap_or(true);
-    let info = match service.collection_info(&request.collection).await {
+    let info = match service.collection_info(&physical_collection).await {
         Err(KbError::CollectionNotFound(_)) if create_if_missing => {
-            match service.create_collection(&request.collection).await {
+            match service.create_collection(&physical_collection).await {
                 Err(KbError::CollectionExists(_)) => {
-                    service.collection_info(&request.collection).await?
+                    service.collection_info(&physical_collection).await?
                 }
                 result => result?,
             }
@@ -391,7 +415,7 @@ pub async fn run_pipeline(
             .jobs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        jobs.insert(job);
+        jobs.insert(job, &access);
     }
 
     pipeline::spawn(
@@ -399,6 +423,7 @@ pub async fn run_pipeline(
         PreparedPipeline {
             job_id: job_id.clone(),
             collection: request.collection,
+            physical_collection,
             input: IngestInput {
                 doc_id,
                 text: request.text,
@@ -417,6 +442,7 @@ pub async fn run_pipeline(
 /// `GET /api/pipeline/jobs/{id}`.
 pub async fn get_pipeline_job(
     State(state): State<AppState>,
+    Extension(access): Extension<AccessContext>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<PipelineJob>> {
     let job = {
@@ -424,7 +450,7 @@ pub async fn get_pipeline_job(
             .jobs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        jobs.get(&id)
+        jobs.get_for(&id, &access)
     };
     job.map(Json)
         .ok_or_else(|| ApiError::not_found("任务不存在或已过期（服务只保留最近 40 个任务）"))
@@ -594,11 +620,35 @@ fn doc_filter(doc_id: &str) -> Filter {
     )])
 }
 
-async fn collections_and_status(state: &AppState) -> (QdrantStatus, Vec<CollectionSummary>) {
+fn read_collection(access: &AccessContext, logical: &str) -> ApiResult<String> {
+    access.scope.read_name(logical).map_err(ApiError::from)
+}
+
+fn write_collection(access: &AccessContext, logical: &str) -> ApiResult<String> {
+    access.scope.write_name(logical).map_err(ApiError::from)
+}
+
+async fn collections_and_status(
+    state: &AppState,
+    access: &AccessContext,
+) -> (QdrantStatus, Vec<CollectionSummary>) {
     let started = Instant::now();
-    match tokio::time::timeout(PROBE_TIMEOUT, state.store.list_collections()).await {
+    match tokio::time::timeout(
+        PROBE_TIMEOUT,
+        state.store.list_scoped_collections(&access.scope),
+    )
+    .await
+    {
         Ok(Ok(collections)) => {
             let latency_ms = started.elapsed().as_millis() as u64;
+            let collections = collections
+                .into_iter()
+                .map(|item| CollectionSummary {
+                    name: item.name,
+                    points_count: item.points_count,
+                    vector_size: item.vector_size,
+                })
+                .collect();
             (
                 QdrantStatus {
                     url: state.qdrant_url.clone(),
@@ -606,14 +656,7 @@ async fn collections_and_status(state: &AppState) -> (QdrantStatus, Vec<Collecti
                     latency_ms: Some(latency_ms),
                     error: None,
                 },
-                collections
-                    .into_iter()
-                    .map(|item| CollectionSummary {
-                        name: item.name,
-                        points_count: item.points_count,
-                        vector_size: item.vector_size,
-                    })
-                    .collect(),
+                collections,
             )
         }
         Ok(Err(error)) => (
@@ -671,4 +714,22 @@ fn json_rejection(rejection: JsonRejection) -> ApiError {
 
 fn query_rejection(rejection: QueryRejection) -> ApiError {
     ApiError::validation(rejection.body_text())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kb_core::namespace::CollectionScope;
+
+    #[test]
+    fn read_only_company_scope_rejects_writes() {
+        let access = AccessContext {
+            scope: CollectionScope::company(false),
+            actor_id: Uuid::new_v4(),
+        };
+
+        let error = write_collection(&access, "policies").unwrap_err();
+        assert_eq!(error.status, StatusCode::FORBIDDEN);
+        assert_eq!(error.code, "FORBIDDEN");
+    }
 }

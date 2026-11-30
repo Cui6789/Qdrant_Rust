@@ -6,13 +6,14 @@ use qdrant_client::qdrant::{Condition, Filter};
 
 use super::payload::{
     build_filter, doc_filter, hit_from_scored_point, payload_extra, payload_str, payload_tags,
-    payload_u64, validate_collection_name, validate_doc_id, validate_search_request,
+    payload_u64, validate_doc_id, validate_search_request,
 };
 use super::KnowledgeBaseService;
 use crate::error::{KbError, Result};
 use crate::models::{
     CollectionInfo, DocumentChunk, DocumentSummary, Page, SearchHit, SearchRequest,
 };
+use crate::namespace::validate_storage_name;
 use crate::rerank::{RankedDocument, RerankProvider};
 use crate::store::ScrollPayloadSelection;
 
@@ -70,7 +71,7 @@ impl KnowledgeBaseService {
         limit: u32,
         cursor: Option<&str>,
     ) -> Result<Page<DocumentSummary>> {
-        validate_collection_name(collection)?;
+        validate_storage_name(collection)?;
         validate_page_limit(limit)?;
         let filter = Filter::must([Condition::matches("chunk_index", 0_i64)]);
         let page = self
@@ -102,7 +103,7 @@ impl KnowledgeBaseService {
         limit: u32,
         cursor: Option<&str>,
     ) -> Result<Page<DocumentChunk>> {
-        validate_collection_name(collection)?;
+        validate_storage_name(collection)?;
         validate_doc_id(doc_id)?;
         validate_page_limit(limit)?;
         let page = self

@@ -6,6 +6,7 @@ use std::time::Duration;
 use kb_core::models::EmbeddingInfo;
 use kb_core::service::KnowledgeBaseService;
 
+use crate::identity::IdentityStore;
 use crate::management::Management;
 
 /// Everything the HTTP layer needs to handle a request.
@@ -13,19 +14,17 @@ use crate::management::Management;
 pub struct AppState {
     /// Knowledge base business logic shared across requests.
     pub service: Arc<KnowledgeBaseService>,
-    /// Required bearer token; `None` disables authentication on `/v1`.
-    pub api_key: Option<String>,
     /// Maximum accepted request body size, in bytes.
     pub max_body_bytes: usize,
     /// Per-request processing timeout.
     pub request_timeout: Duration,
-    /// Config-aware embedding provider details reported by `/health`.
+    /// Config-aware embedding provider details reported by `/v1/health`.
     pub embedding: EmbeddingInfo,
 }
 
 #[derive(Clone)]
 pub(crate) struct HttpState {
-    pub api_key: Option<String>,
+    pub identity: Arc<IdentityStore>,
     pub max_body_bytes: usize,
     pub request_timeout: Duration,
     runtime: Runtime,
@@ -41,7 +40,11 @@ enum Runtime {
 }
 
 impl HttpState {
-    pub fn new(base: AppState, management: Option<Arc<Management>>) -> Self {
+    pub fn new(
+        base: AppState,
+        management: Option<Arc<Management>>,
+        identity: Arc<IdentityStore>,
+    ) -> Self {
         let runtime = match management {
             Some(management) => Runtime::Managed(management),
             None => Runtime::Fixed {
@@ -51,7 +54,7 @@ impl HttpState {
         };
         Self {
             runtime,
-            api_key: base.api_key,
+            identity,
             max_body_bytes: base.max_body_bytes,
             request_timeout: base.request_timeout,
         }

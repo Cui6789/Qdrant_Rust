@@ -57,6 +57,7 @@ impl From<KbError> for ApiError {
                 (StatusCode::UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_FORMAT")
             }
             KbError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED"),
+            KbError::Forbidden(_) => (StatusCode::FORBIDDEN, "FORBIDDEN"),
             KbError::CollectionNotFound(_) => (StatusCode::NOT_FOUND, "COLLECTION_NOT_FOUND"),
             KbError::CollectionExists(_) => (StatusCode::CONFLICT, "COLLECTION_EXISTS"),
             KbError::DimensionMismatch(_) => (StatusCode::CONFLICT, "EMBEDDING_DIM_MISMATCH"),
@@ -86,5 +87,18 @@ impl IntoResponse for ApiError {
             }),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_core_errors_map_to_http_forbidden() {
+        let error = ApiError::from(KbError::Forbidden("write access denied".into()));
+
+        assert_eq!(error.status, StatusCode::FORBIDDEN);
+        assert_eq!(error.code, "FORBIDDEN");
     }
 }

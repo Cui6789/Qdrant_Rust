@@ -48,6 +48,8 @@ impl Category {
 #[derive(Properties, PartialEq)]
 pub struct CategoryNavProps {
     pub active: Category,
+    #[prop_or(true)]
+    pub can_ingest: bool,
     pub on_select: Callback<Category>,
 }
 
@@ -58,7 +60,7 @@ pub fn category_nav(props: &CategoryNavProps) -> Html {
         <nav class="wb-cat-nav" aria-label="工作台类别">
             <p class="wb-kicker">{ "Workspace" }</p>
             <div class="wb-cat-grid">
-                { for Category::all().into_iter().map(|category| {
+                { for Category::all().into_iter().filter(|category| props.can_ingest || *category != Category::Ingest).map(|category| {
                     let selected = category == props.active;
                     let on_select = props.on_select.clone();
                     html! {

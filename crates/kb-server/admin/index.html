@@ -4,8 +4,8 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light">
-    <meta name="description" content="KB Server 向量库管理运维界面">
-    <title>向量库管理</title>
+    <meta name="description" content="KB Server 公司知识库管理员控制台">
+    <title>公司知识库管理</title>
     <link rel="stylesheet" href="/admin/admin.css">
     <script src="/admin/admin.js" defer></script>
   </head>
@@ -15,7 +15,8 @@
     <div class="app-shell">
       <header class="topbar">
         <div class="brand">
-          <h1>向量库管理</h1>
+          <h1>公司知识库管理</h1>
+          <p class="brand-scope">管理员控制台 · 公司默认范围</p>
         </div>
         <div class="topbar-actions">
           <span id="sessionStatus" class="session-chip" data-state="idle">
@@ -32,7 +33,7 @@
       </header>
 
       <div id="feedback" class="feedback" role="status" aria-live="polite" aria-atomic="true" data-tone="info">
-        <p id="feedbackMessage">输入管理员访问密钥以连接。</p>
+        <p id="feedbackMessage">请使用管理员账号登录。</p>
         <button id="feedbackDismiss" class="feedback-dismiss" type="button" aria-label="收起提示">
           收起
         </button>
@@ -42,37 +43,104 @@
         <section id="authView" class="auth-view" aria-labelledby="authTitle">
           <div class="auth-panel">
             <div class="auth-intro">
-              <h2 id="authTitle">管理员访问</h2>
-              <p>使用管理员访问密钥连接当前知识库服务。</p>
+              <h2 id="authTitle">管理员登录</h2>
+              <p>使用具备管理员角色的账号进入公司知识库控制台。</p>
+              <p class="auth-footnote">个人账号仍可通过用户工作台访问获授的个人或部门范围。</p>
             </div>
 
-            <form id="signInForm" class="auth-card" novalidate>
+            <form id="signInForm" class="auth-card" method="post" autocomplete="on" novalidate>
               <div class="field">
-                <label for="accessKeyInput">管理员访问密钥</label>
+                <label for="usernameInput">用户名</label>
                 <input
-                  id="accessKeyInput"
-                  name="access-key"
-                  type="password"
-                  autocomplete="off"
+                  id="usernameInput"
+                  name="username"
+                  type="text"
+                  autocomplete="username"
                   autocapitalize="none"
                   spellcheck="false"
+                  maxlength="64"
+                  required
+                >
+              </div>
+              <div class="field">
+                <label for="passwordInput">密码</label>
+                <input
+                  id="passwordInput"
+                  name="password"
+                  type="password"
+                  autocomplete="current-password"
                   required
                 >
               </div>
               <p id="signInError" class="inline-alert" role="alert" hidden></p>
               <button id="signInSubmit" class="button button-primary button-wide" type="submit">
-                验证并进入
+                安全登录
               </button>
             </form>
           </div>
         </section>
 
-        <section id="adminView" class="admin-view" aria-label="向量库管理操作台" hidden>
-          <div class="workspace">
+        <section id="adminView" class="admin-view" aria-label="公司知识库管理操作台" hidden>
+          <div class="admin-nav">
+            <div class="admin-nav-context">
+              <span>公司知识库</span>
+              <strong id="adminIdentityLabel">管理员</strong>
+            </div>
+            <div class="admin-tabs" role="tablist" aria-label="管理员管理区域">
+              <button
+                id="collectionsTab"
+                class="admin-tab"
+                type="button"
+                role="tab"
+                aria-selected="true"
+                aria-controls="collectionsPanel"
+                data-admin-panel="collections"
+              >
+                公司集合与文档
+              </button>
+              <button
+                id="accountsTab"
+                class="admin-tab"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                aria-controls="accountsPanel"
+                data-admin-panel="accounts"
+                tabindex="-1"
+              >
+                用户账号
+              </button>
+              <button
+                id="departmentsTab"
+                class="admin-tab"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                aria-controls="departmentsPanel"
+                data-admin-panel="departments"
+                tabindex="-1"
+              >
+                部门
+              </button>
+            </div>
+          </div>
+
+          <section
+            id="collectionsPanel"
+            class="admin-panel"
+            role="tabpanel"
+            aria-labelledby="collectionsTab"
+          >
+            <div class="company-scope-bar">
+              <span class="scope-badge">公司范围</span>
+              <p>此工作台读取当前公司的默认知识库集合与文档；个人和部门范围由用户工作台管理。</p>
+            </div>
+
+            <div class="workspace">
             <aside class="collection-rail" aria-labelledby="collectionsHeading">
               <div class="rail-heading">
                 <div>
-                  <h2 id="collectionsHeading">集合</h2>
+                  <h2 id="collectionsHeading">公司集合</h2>
                 </div>
                 <button
                   id="refreshCollectionsButton"
@@ -113,7 +181,7 @@
                 <p id="collectionFormStatus" class="inline-status" role="status" aria-live="polite"></p>
               </form>
 
-              <p class="rail-footnote">集合删除后不可由此界面恢复。</p>
+              <p class="rail-footnote">公司默认范围。集合删除后不可由此界面恢复。</p>
             </aside>
 
             <div class="ledger-column" aria-labelledby="selectedCollectionName">
@@ -314,7 +382,154 @@
                 加载更多片段
               </button>
             </aside>
-          </div>
+            </div>
+          </section>
+
+          <section
+            id="accountsPanel"
+            class="admin-panel management-view"
+            role="tabpanel"
+            aria-labelledby="accountsTab"
+            hidden
+          >
+            <div class="management-shell">
+              <header class="management-heading">
+                <div>
+                  <p class="management-kicker">账号目录</p>
+                  <h2>用户账号</h2>
+                  <p>维护登录账号、角色、启用状态和部门归属。关闭账号会阻止其继续认证，账号记录不会被删除。</p>
+                </div>
+                <div class="management-actions">
+                  <button id="refreshUsersButton" class="button button-quiet" type="button" disabled>
+                    刷新账号
+                  </button>
+                  <button id="openCreateUserButton" class="button button-primary" type="button" disabled>
+                    新建账号
+                  </button>
+                </div>
+              </header>
+
+              <aside class="management-notice" aria-label="权限边界说明">
+                <strong>权限边界</strong>
+                <p>这里仅展示账号管理所需的身份与授权信息。管理员角色不会自动获得其他用户的个人资料、部门内容或知识库数据访问权。</p>
+              </aside>
+
+              <section class="management-table-panel" aria-labelledby="usersHeading">
+                <div class="management-toolbar">
+                  <div>
+                    <h3 id="usersHeading">账号列表</h3>
+                    <p id="usersCount" class="section-note">尚未读取账号。</p>
+                  </div>
+                  <p id="usersStatus" class="inline-status" role="status" aria-live="polite"></p>
+                </div>
+                <div class="table-wrap">
+                  <table class="ledger-table management-table" aria-label="用户账号列表">
+                    <thead>
+                      <tr>
+                        <th scope="col">账号</th>
+                        <th scope="col">角色</th>
+                        <th scope="col">状态</th>
+                        <th scope="col">部门归属</th>
+                        <th scope="col">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody id="usersBody"></tbody>
+                  </table>
+                  <p id="usersEmpty" class="empty-note document-empty" hidden>
+                    尚未创建用户账号。
+                  </p>
+                </div>
+              </section>
+            </div>
+          </section>
+
+          <section
+            id="departmentsPanel"
+            class="admin-panel management-view"
+            role="tabpanel"
+            aria-labelledby="departmentsTab"
+            hidden
+          >
+            <div class="management-shell">
+              <header class="management-heading">
+                <div>
+                  <p class="management-kicker">授权结构</p>
+                  <h2>部门</h2>
+                  <p>部门用于界定用户账号的授权归属。当前接口支持创建和读取部门，管理台不提供删除操作。</p>
+                </div>
+                <div class="management-actions">
+                  <button id="refreshDepartmentsButton" class="button button-quiet" type="button" disabled>
+                    刷新部门
+                  </button>
+                </div>
+              </header>
+
+              <div class="management-grid">
+                <section class="management-table-panel" aria-labelledby="departmentsHeading">
+                  <div class="management-toolbar">
+                    <div>
+                      <h3 id="departmentsHeading">部门列表</h3>
+                      <p id="departmentsCount" class="section-note">尚未读取部门。</p>
+                    </div>
+                    <p id="departmentsStatus" class="inline-status" role="status" aria-live="polite"></p>
+                  </div>
+                  <div class="table-wrap">
+                    <table class="ledger-table department-table" aria-label="部门列表">
+                      <thead>
+                        <tr>
+                          <th scope="col">名称</th>
+                          <th scope="col">标识</th>
+                        </tr>
+                      </thead>
+                      <tbody id="departmentsBody"></tbody>
+                    </table>
+                    <p id="departmentsEmpty" class="empty-note document-empty" hidden>
+                      尚未创建部门。
+                    </p>
+                  </div>
+                </section>
+
+                <aside class="management-card" aria-labelledby="createDepartmentHeading">
+                  <p class="management-kicker">新建部门</p>
+                  <h3 id="createDepartmentHeading">添加授权归属</h3>
+                  <form id="createDepartmentForm" class="form-stack" novalidate>
+                    <div class="field">
+                      <label for="departmentName">部门名称</label>
+                      <input
+                        id="departmentName"
+                        name="department-name"
+                        type="text"
+                        autocomplete="off"
+                        maxlength="120"
+                        required
+                        disabled
+                      >
+                    </div>
+                    <div class="field">
+                      <label for="departmentSlug">部门标识</label>
+                      <input
+                        id="departmentSlug"
+                        name="department-slug"
+                        type="text"
+                        autocomplete="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                        maxlength="64"
+                        placeholder="例如：customer-support"
+                        required
+                        disabled
+                      >
+                      <p class="field-help">标识用于账号授权，请使用服务端接受的稳定英文或数字标识。</p>
+                    </div>
+                    <p id="departmentFormStatus" class="inline-status" role="status" aria-live="polite"></p>
+                    <button id="createDepartmentSubmit" class="button button-primary button-wide" type="submit" disabled>
+                      创建部门
+                    </button>
+                  </form>
+                </aside>
+              </div>
+            </div>
+          </section>
         </section>
       </main>
     </div>
@@ -892,6 +1107,76 @@
           <button id="confirmAcceptButton" class="button button-danger" type="button">确认删除</button>
         </footer>
       </div>
+    </dialog>
+
+    <dialog id="accountDialog" class="dialog dialog-medium" aria-labelledby="accountDialogTitle">
+      <form id="accountForm" class="dialog-form" method="post" novalidate>
+        <header class="dialog-heading">
+          <div>
+            <p id="accountDialogKicker" class="dialog-kicker">新建账号</p>
+            <h2 id="accountDialogTitle">创建用户账号</h2>
+          </div>
+          <button class="dialog-close" type="button" data-close-dialog="accountDialog">关闭</button>
+        </header>
+        <div class="dialog-body form-stack">
+          <div class="field">
+            <label for="accountUsername">用户名</label>
+            <input
+              id="accountUsername"
+              name="account-username"
+              type="text"
+              autocomplete="off"
+              autocapitalize="none"
+              spellcheck="false"
+              maxlength="64"
+              required
+            >
+            <p id="accountUsernameHelp" class="field-help">用户名用于登录，创建后不可在此修改。</p>
+          </div>
+          <div class="field">
+            <label id="accountPasswordLabel" for="accountPassword">初始密码</label>
+            <input
+              id="accountPassword"
+              name="account-password"
+              type="password"
+              autocomplete="new-password"
+              minlength="12"
+              maxlength="256"
+              required
+            >
+            <p id="accountPasswordHelp" class="field-help">至少 12 个字符。</p>
+          </div>
+          <div class="form-grid form-grid-two">
+            <div class="field">
+              <label for="accountRole">角色</label>
+              <select id="accountRole" name="account-role">
+                <option value="user">普通用户</option>
+                <option value="admin">管理员</option>
+              </select>
+            </div>
+            <label id="accountActiveWrap" class="account-active-field" for="accountActive" hidden>
+              <input id="accountActive" name="account-active" type="checkbox" checked>
+              <span>
+                <strong>账号启用</strong>
+                <small>关闭后该账号无法通过认证。</small>
+              </span>
+            </label>
+          </div>
+          <fieldset class="account-departments-fieldset">
+            <legend>部门归属</legend>
+            <p class="field-help">可选择一个或多个部门；留空表示不分配部门。</p>
+            <div id="accountDepartmentChoices" class="account-department-grid"></div>
+            <p id="accountDepartmentsEmpty" class="field-help" hidden>
+              暂无部门。可先在“部门”页创建。
+            </p>
+          </fieldset>
+          <p id="accountFormStatus" class="inline-status" role="status" aria-live="polite"></p>
+        </div>
+        <footer class="dialog-actions">
+          <button class="button button-quiet" type="button" data-close-dialog="accountDialog">取消</button>
+          <button id="accountSubmit" class="button button-primary" type="submit">创建账号</button>
+        </footer>
+      </form>
     </dialog>
 
     <noscript>

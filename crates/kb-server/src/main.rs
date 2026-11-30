@@ -10,7 +10,8 @@ use axum::Router;
 use kb_core::config::AppConfig;
 use kb_core::models::EmbeddingInfo;
 use kb_core::store::QdrantStore;
-use kb_server::api::build_managed_router;
+use kb_server::api::{build_managed_router, build_workbench_api};
+use kb_server::identity::IdentityStore;
 use kb_server::management::Management;
 use kb_server::state::AppState;
 use tokio::net::TcpListener;
@@ -23,13 +24,21 @@ async fn main() -> Result<()> {
 
     let config_path = parse_config_path()?;
     let config = AppConfig::load(config_path.as_deref()).context("failed to load configuration")?;
+    let identity = Arc::new(
+        IdentityStore::open(
+            &config.auth.database_path,
+            &config.auth.bootstrap_username,
+            &env::var("KB_AUTH__BOOTSTRAP_PASSWORD").unwrap_or_default(),
+        )
+        .await
+        .context("failed to initialize the account database")?,
+    );
 
     // Startup logs never include API keys.
     tracing::info!(
         host = %config.server.host,
         port = config.server.port,
         qdrant_url = %config.qdrant.url,
-        auth_enabled = !config.server.api_key.is_empty(),
         max_body_mb = config.server.max_body_mb,
         request_timeout_secs = config.server.request_timeout_secs,
         "starting kb-server"
@@ -57,16 +66,14 @@ async fn main() -> Result<()> {
         }
     };
     tracing::info!(provider = %embedding.provider, model = %embedding.model, dimension = embedding.dimension, "embedding provider ready");
-    let api_key = (!config.server.api_key.is_empty()).then(|| config.server.api_key.clone());
     let max_body_bytes = config.server.max_body_mb.saturating_mul(1024 * 1024);
     let state = AppState {
         service,
-        api_key,
         max_body_bytes,
         request_timeout: Duration::from_secs(config.server.request_timeout_secs),
         embedding,
     };
-    let app = build_managed_router(state, management.clone());
+    let app = build_managed_router(state, management.clone(), identity.clone());
 
     let listener = TcpListener::bind((config.server.host.as_str(), config.server.port))
         .await
@@ -76,7 +83,8 @@ async fn main() -> Result<()> {
                 config.server.host, config.server.port
             )
         })?;
-    let workbench = open_workbench(management, store, config.qdrant.url).await?;
+    let workbench =
+        open_workbench(app.clone(), identity, management, store, config.qdrant.url).await?;
     tracing::info!(address = %listener.local_addr()?, "kb-server listening");
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -104,8 +112,10 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Enable the local, unauthenticated workbench only when explicitly requested.
+/// Serve the workbench and the shared account and admin routes on its origin.
 async fn open_workbench(
+    app: Router,
+    identity: Arc<IdentityStore>,
     management: Arc<Management>,
     store: Arc<QdrantStore>,
     qdrant_url: String,
@@ -133,7 +143,8 @@ async fn open_workbench(
         );
     }
     let state = kb_dashboard::AppState::new(store, qdrant_url, move || management.snapshot());
-    Ok(Some((listener, kb_dashboard::build_app(state, ui_dir))))
+    let workbench = kb_dashboard::build_app(build_workbench_api(state, identity), ui_dir);
+    Ok(Some((listener, workbench.merge(app))))
 }
 
 async fn serve(

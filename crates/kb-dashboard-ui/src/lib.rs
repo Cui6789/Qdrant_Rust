@@ -12,6 +12,7 @@
 
 pub mod api;
 mod app;
+pub mod auth;
 pub mod components;
 pub mod icons;
 pub mod util;

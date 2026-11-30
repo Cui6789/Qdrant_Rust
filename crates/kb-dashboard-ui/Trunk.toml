@@ -13,3 +13,9 @@ open = false
 
 [[proxy]]
 backend = "http://127.0.0.1:8090/api/"
+
+[[proxy]]
+backend = "http://127.0.0.1:8090/auth/"
+
+[[proxy]]
+backend = "http://127.0.0.1:8090/admin/"

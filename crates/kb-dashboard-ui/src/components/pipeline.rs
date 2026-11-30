@@ -107,6 +107,15 @@ pub fn pipeline_section(props: &PipelineProps) -> Html {
     let error = use_state(|| None::<String>);
     let log_ref = use_node_ref();
     let api = use_context::<ApiClient>().unwrap_or_default();
+    let alive = use_mut_ref(|| true);
+
+    {
+        let alive = alive.clone();
+        use_effect_with((), move |_| {
+            *alive.borrow_mut() = true;
+            move || *alive.borrow_mut() = false
+        });
+    }
 
     {
         let log_ref = log_ref.clone();
@@ -163,6 +172,7 @@ pub fn pipeline_section(props: &PipelineProps) -> Html {
         let on_collection = props.on_collection.clone();
         let on_done = props.on_done.clone();
         let embedding_configured = props.embedding_configured;
+        let alive = alive.clone();
         Callback::from(move |event: SubmitEvent| {
             event.prevent_default();
             if *submitting {
@@ -208,13 +218,25 @@ pub fn pipeline_section(props: &PipelineProps) -> Html {
             let api = api.clone();
             let on_collection = on_collection.clone();
             let on_done = on_done.clone();
+            let alive = alive.clone();
             spawn_local(async move {
-                match api.start_pipeline(&request).await {
+                let started = api.start_pipeline(&request).await;
+                if !*alive.borrow() {
+                    return;
+                }
+                match started {
                     Ok(started) => {
                         let id = started.job_id;
                         let mut saw_finish = false;
                         for _ in 0..2400 {
-                            match api.pipeline_job(&id).await {
+                            if !*alive.borrow() {
+                                return;
+                            }
+                            let snapshot = api.pipeline_job(&id).await;
+                            if !*alive.borrow() {
+                                return;
+                            }
+                            match snapshot {
                                 Ok(snapshot) => {
                                     let finished = snapshot.status.is_finished();
                                     let failed = snapshot.status == JobStatus::Failed;
@@ -234,6 +256,9 @@ pub fn pipeline_section(props: &PipelineProps) -> Html {
                                 }
                             }
                             TimeoutFuture::new(300).await;
+                        }
+                        if !*alive.borrow() {
+                            return;
                         }
                         if !saw_finish && error.is_none() {
                             error.set(Some(

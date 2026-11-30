@@ -1,6 +1,8 @@
 //! Search and browse section: keyword filtering, semantic search, document
 //! detail and deletion.
 
+use std::{cell::RefCell, rc::Rc};
+
 use gloo_timers::callback::Interval;
 use kb_dashboard_types::{
     CollectionSummary, DocumentDetailResponse, DocumentListResponse, SearchResponse,
@@ -23,6 +25,8 @@ pub struct BrowserProps {
     pub on_collection: Callback<String>,
     pub refresh_nonce: u32,
     pub embedding_configured: bool,
+    #[prop_or(true)]
+    pub can_write: bool,
     pub on_changed: Callback<()>,
     pub on_open_ingest: Callback<()>,
 }
@@ -45,6 +49,19 @@ pub fn browser_section(props: &BrowserProps) -> Html {
     let search_error = use_state(|| None::<String>);
     let search_results = use_state(|| None::<SearchResponse>);
     let api = use_context::<ApiClient>().unwrap_or_default();
+    let alive = use_mut_ref(|| true);
+    let docs_request = use_mut_ref(|| 0u64);
+    let detail_request = use_mut_ref(|| 0u64);
+    let delete_request = use_mut_ref(|| 0u64);
+    let search_request = use_mut_ref(|| 0u64);
+
+    {
+        let alive = alive.clone();
+        use_effect_with((), move |_| {
+            *alive.borrow_mut() = true;
+            move || *alive.borrow_mut() = false
+        });
+    }
 
     let on_open_ingest = {
         let callback = props.on_open_ingest.clone();
@@ -67,13 +84,36 @@ pub fn browser_section(props: &BrowserProps) -> Html {
 
     {
         let search_results = search_results.clone();
+        let search_error = search_error.clone();
+        let searching = searching.clone();
+        let search_request = search_request.clone();
         let detail = detail.clone();
+        let detail_loading = detail_loading.clone();
         let detail_error = detail_error.clone();
+        let detail_request = detail_request.clone();
+        let deleting = deleting.clone();
+        let delete_request = delete_request.clone();
         let active = props.active_collection.clone();
         use_effect_with(active, move |_| {
+            {
+                let mut sequence = search_request.borrow_mut();
+                *sequence = sequence.wrapping_add(1);
+            }
+            {
+                let mut sequence = detail_request.borrow_mut();
+                *sequence = sequence.wrapping_add(1);
+            }
+            {
+                let mut sequence = delete_request.borrow_mut();
+                *sequence = sequence.wrapping_add(1);
+            }
             search_results.set(None);
+            search_error.set(None);
+            searching.set(false);
             detail.set(None);
+            detail_loading.set(false);
             detail_error.set(None);
+            deleting.set(false);
             || ()
         });
     }
@@ -102,6 +142,8 @@ pub fn browser_section(props: &BrowserProps) -> Html {
         let live = *live;
         let tick = *manual_tick;
         let api = api.clone();
+        let alive = alive.clone();
+        let docs_request = docs_request.clone();
         use_effect_with(
             (collection.clone(), filter.clone(), nonce, live, tick),
             move |_| {
@@ -113,6 +155,8 @@ pub fn browser_section(props: &BrowserProps) -> Html {
                     let loading = loading.clone();
                     let collection = collection.clone();
                     let filter = filter.clone();
+                    let alive = alive.clone();
+                    let docs_request = docs_request.clone();
                     move || {
                         let Some(name) = collection.clone() else {
                             docs.set(None);
@@ -127,9 +171,20 @@ pub fn browser_section(props: &BrowserProps) -> Html {
                         }
                         let query = filter.clone();
                         let api = api.clone();
+                        let alive = alive.clone();
+                        let docs_request = docs_request.clone();
+                        let request_id = {
+                            let mut sequence = docs_request.borrow_mut();
+                            *sequence = sequence.wrapping_add(1);
+                            *sequence
+                        };
                         spawn_local(async move {
                             let query_opt = (!query.trim().is_empty()).then_some(query.as_str());
-                            match api.documents(&name, query_opt, 2_000).await {
+                            let response = api.documents(&name, query_opt, 2_000).await;
+                            if !request_is_current(&alive, &docs_request, request_id) {
+                                return;
+                            }
+                            match response {
                                 Ok(data) => {
                                     docs.set(Some(data));
                                     error.set(None);
@@ -157,6 +212,8 @@ pub fn browser_section(props: &BrowserProps) -> Html {
         let detail_loading = detail_loading.clone();
         let detail_error = detail_error.clone();
         let collection = props.active_collection.clone();
+        let alive = alive.clone();
+        let detail_request = detail_request.clone();
         Callback::from(move |doc_id: String| {
             let Some(collection) = collection.clone() else {
                 return;
@@ -168,8 +225,19 @@ pub fn browser_section(props: &BrowserProps) -> Html {
             let detail = detail.clone();
             let detail_loading = detail_loading.clone();
             let detail_error = detail_error.clone();
+            let alive = alive.clone();
+            let detail_request = detail_request.clone();
+            let request_id = {
+                let mut sequence = detail_request.borrow_mut();
+                *sequence = sequence.wrapping_add(1);
+                *sequence
+            };
             spawn_local(async move {
-                match api.document_detail(&collection, &doc_id).await {
+                let response = api.document_detail(&collection, &doc_id).await;
+                if !request_is_current(&alive, &detail_request, request_id) {
+                    return;
+                }
+                match response {
                     Ok(data) => detail.set(Some(data)),
                     Err(failure) => detail_error.set(Some(failure.message)),
                 }
@@ -181,10 +249,22 @@ pub fn browser_section(props: &BrowserProps) -> Html {
         let detail = detail.clone();
         let detail_loading = detail_loading.clone();
         let detail_error = detail_error.clone();
+        let deleting = deleting.clone();
+        let detail_request = detail_request.clone();
+        let delete_request = delete_request.clone();
         Callback::from(move |_| {
+            {
+                let mut sequence = detail_request.borrow_mut();
+                *sequence = sequence.wrapping_add(1);
+            }
+            {
+                let mut sequence = delete_request.borrow_mut();
+                *sequence = sequence.wrapping_add(1);
+            }
             detail.set(None);
             detail_loading.set(false);
             detail_error.set(None);
+            deleting.set(false);
         })
     };
 
@@ -197,6 +277,9 @@ pub fn browser_section(props: &BrowserProps) -> Html {
         let manual_tick = manual_tick.clone();
         let on_changed = props.on_changed.clone();
         let search_results = search_results.clone();
+        let alive = alive.clone();
+        let detail_request = detail_request.clone();
+        let delete_request = delete_request.clone();
         Callback::from(move |_| {
             let Some(current) = (*detail).clone() else {
                 return;
@@ -226,17 +309,38 @@ pub fn browser_section(props: &BrowserProps) -> Html {
             let manual_tick = manual_tick.clone();
             let on_changed = on_changed.clone();
             let search_results = search_results.clone();
+            let alive = alive.clone();
+            let detail_request = detail_request.clone();
+            let delete_request = delete_request.clone();
+            let detail_request_id = *detail_request.borrow();
+            let delete_request_id = {
+                let mut sequence = delete_request.borrow_mut();
+                *sequence = sequence.wrapping_add(1);
+                *sequence
+            };
             spawn_local(async move {
-                match api.delete_document(&collection, &current.doc_id).await {
+                let response = api.delete_document(&collection, &current.doc_id).await;
+                if !*alive.borrow() {
+                    return;
+                }
+                let deletion_is_current = *delete_request.borrow() == delete_request_id;
+                match response {
                     Ok(_) => {
-                        detail.set(None);
-                        search_results.set(None);
                         manual_tick.set(*manual_tick + 1);
                         on_changed.emit(());
+                        if *detail_request.borrow() == detail_request_id {
+                            detail.set(None);
+                            search_results.set(None);
+                        }
                     }
-                    Err(failure) => detail_error.set(Some(failure.message)),
+                    Err(failure) if deletion_is_current => {
+                        detail_error.set(Some(failure.message));
+                    }
+                    Err(_) => {}
                 }
-                deleting.set(false);
+                if deletion_is_current {
+                    deleting.set(false);
+                }
             });
         })
     };
@@ -287,6 +391,8 @@ pub fn browser_section(props: &BrowserProps) -> Html {
         let search_results = search_results.clone();
         let collection = props.active_collection.clone();
         let embedding_configured = props.embedding_configured;
+        let alive = alive.clone();
+        let search_request = search_request.clone();
         Callback::from(move |event: SubmitEvent| {
             event.prevent_default();
             if *searching {
@@ -312,8 +418,19 @@ pub fn browser_section(props: &BrowserProps) -> Html {
             let searching = searching.clone();
             let search_error = search_error.clone();
             let search_results = search_results.clone();
+            let alive = alive.clone();
+            let search_request = search_request.clone();
+            let request_id = {
+                let mut sequence = search_request.borrow_mut();
+                *sequence = sequence.wrapping_add(1);
+                *sequence
+            };
             spawn_local(async move {
-                match api.search(&collection, &query, 8).await {
+                let response = api.search(&collection, &query, 8).await;
+                if !request_is_current(&alive, &search_request, request_id) {
+                    return;
+                }
+                match response {
                     Ok(response) => search_results.set(Some(response)),
                     Err(failure) => search_error.set(Some(failure.message)),
                 }
@@ -324,7 +441,12 @@ pub fn browser_section(props: &BrowserProps) -> Html {
     let on_search_clear = {
         let search_results = search_results.clone();
         let search_error = search_error.clone();
+        let search_request = search_request.clone();
         Callback::from(move |_| {
+            {
+                let mut sequence = search_request.borrow_mut();
+                *sequence = sequence.wrapping_add(1);
+            }
             search_results.set(None);
             search_error.set(None);
         })
@@ -376,10 +498,18 @@ pub fn browser_section(props: &BrowserProps) -> Html {
                             <span class="notice-icon">{ icons::layers() }</span>
                             <div>
                                 <strong>{ "还没有集合" }</strong>
-                                <p>{ "在上方入库流程中提交第一篇文档，集合会自动创建。" }</p>
+                                <p>{ if props.can_write {
+                                    "在上方入库流程中提交第一篇文档，集合会自动创建。"
+                                } else {
+                                    "当前数据范围还没有可浏览的集合。"
+                                } }</p>
                             </div>
-                            <button class="button button-small" type="button"
-                                onclick={on_open_ingest.clone()}>{ "去入库" }</button>
+                            { if props.can_write {
+                                html! {
+                                    <button class="button button-small" type="button"
+                                        onclick={on_open_ingest.clone()}>{ "去入库" }</button>
+                                }
+                            } else { Html::default() } }
                         </div>
                     }
                 } else {
@@ -722,11 +852,17 @@ pub fn browser_section(props: &BrowserProps) -> Html {
                                                 }) }
                                             </div>
                                             <div class="modal-actions">
-                                                <button class="button button-danger" type="button"
-                                                    onclick={on_delete.clone()} disabled={*deleting}>
-                                                    { if *deleting { html! { <Spinner /> } } else { icons::trash() } }
-                                                    { if *deleting { "正在删除…" } else { "删除这篇文档" } }
-                                                </button>
+                                                { if props.can_write {
+                                                    html! {
+                                                        <button class="button button-danger" type="button"
+                                                            onclick={on_delete.clone()} disabled={*deleting}>
+                                                            { if *deleting { html! { <Spinner /> } } else { icons::trash() } }
+                                                            { if *deleting { "正在删除…" } else { "删除这篇文档" } }
+                                                        </button>
+                                                    }
+                                                } else {
+                                                    html! { <span class="modal-readonly">{ "当前范围只读" }</span> }
+                                                } }
                                                 <button class="button button-ghost" type="button" onclick={close_detail.clone()}>
                                                     { "关闭" }
                                                 </button>
@@ -750,4 +886,12 @@ pub fn browser_section(props: &BrowserProps) -> Html {
             </main>
         </>
     }
+}
+
+fn request_is_current(
+    alive: &Rc<RefCell<bool>>,
+    generation: &Rc<RefCell<u64>>,
+    request_id: u64,
+) -> bool {
+    *alive.borrow() && *generation.borrow() == request_id
 }

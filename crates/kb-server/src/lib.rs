@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod error;
+pub mod identity;
 pub mod management;
 pub mod state;
 
